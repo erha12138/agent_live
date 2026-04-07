@@ -1,0 +1,399 @@
+{
+  "type": "webrtc_stats_window",
+  "ts": "2026-04-07T04:48:43.846Z",
+  "window_sec": 2,
+  "sample_interval_ms": 200,
+  "trigger": {
+    "t_ms": 43025,
+    "ts": "2026-04-07T04:48:41.845Z"
+  },
+  "meta": {
+    "kind": "chat",
+    "round_dir": "video1/Q_4",
+    "text_len": 221
+  },
+  "round_dir": "video1/Q_4",
+  "suffix_part": null,
+  "samples": [
+    {
+      "t_ms": 41199,
+      "ts": "2026-04-07T04:48:40.019Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 41400,
+      "ts": "2026-04-07T04:48:40.220Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 41600,
+      "ts": "2026-04-07T04:48:40.420Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 41799,
+      "ts": "2026-04-07T04:48:40.619Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 41999,
+      "ts": "2026-04-07T04:48:40.819Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 42199,
+      "ts": "2026-04-07T04:48:41.019Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 42400,
+      "ts": "2026-04-07T04:48:41.219Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 42600,
+      "ts": "2026-04-07T04:48:41.420Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 42800,
+      "ts": "2026-04-07T04:48:41.620Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43000,
+      "ts": "2026-04-07T04:48:41.820Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43200,
+      "ts": "2026-04-07T04:48:42.020Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43399,
+      "ts": "2026-04-07T04:48:42.219Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43601,
+      "ts": "2026-04-07T04:48:42.421Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43805,
+      "ts": "2026-04-07T04:48:42.625Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 43999,
+      "ts": "2026-04-07T04:48:42.819Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 44199,
+      "ts": "2026-04-07T04:48:43.019Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 44400,
+      "ts": "2026-04-07T04:48:43.220Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 44599,
+      "ts": "2026-04-07T04:48:43.419Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 44799,
+      "ts": "2026-04-07T04:48:43.619Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    },
+    {
+      "t_ms": 45000,
+      "ts": "2026-04-07T04:48:43.820Z",
+      "source": "file",
+      "stats_source": "discover:engine.pcManager.publisher",
+      "outbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null
+      },
+      "inbound": {
+        "bitrate_kbps": null,
+        "framesPerSecond": null,
+        "packetsLost": null,
+        "jitter": null
+      },
+      "transport": {
+        "roundTripTime": null
+      }
+    }
+  ]
+}

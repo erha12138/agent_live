@@ -1,0 +1,22 @@
+{
+  "round_dir": "video1/Q_2",
+  "user_question": "What happens to the worker who is standing upright at the beginning of the clip as the action progresses?\n\nOptions:\nA. He walks away and exits the scene\nB. He moves closer to the trash and bends down to collect garbage\nC. He remains standing still throughout\nD. He climbs onto the wall-mounted structure\n\nAnswer with the option letter only (e.g. A) when options are given; besides give brief reason of your option.",
+  "assistant_reply": "B",
+  "agent_frames_saved": 5,
+  "agent_frames_total": 5,
+  "related_files": {
+    "q_folder": "video1/Q_2",
+    "webrtc_stats": "webrtc_stats.json",
+    "source_00": "source_00.jpg",
+    "agent_00": "agent_00.jpg",
+    "source_01": "source_01.jpg",
+    "agent_01": "agent_01.jpg",
+    "source_02": "source_02.jpg",
+    "agent_02": "agent_02.jpg",
+    "source_03": "source_03.jpg",
+    "agent_03": "agent_03.jpg",
+    "source_04": "source_04.jpg",
+    "agent_04": "agent_04.jpg"
+  },
+  "recorded_at": "2026-04-07T15:57:09"
+}
