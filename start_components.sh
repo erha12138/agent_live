@@ -59,7 +59,12 @@ if is_running "$AGENT_PATTERN"; then
 else
   echo "[start_all] 启动服务端 agent：$AGENT_SCRIPT"
   # dev 模式启动热重载/开发连接逻辑（由 livekit-agents 内部实现）
-  "$PYTHON" "$WORKDIR/$AGENT_SCRIPT" dev >"$AGENT_LOG" 2>&1 &
+  # 注意：本项目的 .env 里可能配置了 HTTP(S)_PROXY 以便访问外部多模态/TTS API。
+  # 但 livekit-agents worker 连接 ws://LIVEKIT_URL/agent 时，aiohttp 可能仍走代理路径并导致超时。
+  # 为避免“注册 worker 失败”，启动 agent 时强制禁用代理（仅影响本子进程）。
+  HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" http_proxy="" https_proxy="" all_proxy="" \
+    NO_PROXY="${NO_PROXY:-localhost,127.0.0.1}" no_proxy="${no_proxy:-localhost,127.0.0.1}" \
+    "$PYTHON" "$WORKDIR/$AGENT_SCRIPT" dev >"$AGENT_LOG" 2>&1 &
   AGENT_PID=$!
   echo "[start_all] agent pid=$AGENT_PID，日志：$AGENT_LOG"
 fi

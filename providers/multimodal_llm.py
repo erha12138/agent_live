@@ -29,7 +29,8 @@ _AUTO_IMAGE_USAGE_PROMPT = """
 1) 若用户明确要求“看图/根据画面/截图里是什么/视频中发生了什么”等，或问题依赖视觉细节，请读取并使用图片后再回答。
 2) 若问题可以仅凭文本常识或上下文直接回答（如闲聊、通用知识、纯文本改写），不要臆测图片内容，也不要为了凑信息而强行解读图片。
 3) 如果需要看图但图片不足以支撑结论，请明确说明不确定点，并向用户索取更清晰或更多视角画面。
-4) 回答时只输出对用户有帮助的结论，不要暴露你的内部判断流程。
+4) 回答时以自然语言给出完整结论；若题目为选择题，先给出选项字母，再用多段文字说明理由（画面中看到的依据、排除其他选项的原因、不确定处），不要只给一句带过。
+5) 若用户明确要求“简要/一句话”，再压缩长度；默认给出足够细的推理与依据。
 """.strip()
 
 
@@ -103,7 +104,8 @@ def _load_latest_task_images(limit: int = 12) -> list[bytes]:
     if not files:
         return []
     if len(files) > limit:
-        files = files[-limit:]
+        # 保持“按时间顺序、从头到尾”的一致性：取最早的前 N 帧（agent_00, agent_01, ...）
+        files = files[:limit]
 
     images: list[bytes] = []
     for f in files:
@@ -243,7 +245,7 @@ class MultimodalRestLLMStream(llm.LLMStream):
 
         # 可配置“每轮最多送图数”，用于平衡理解效果与 token 成本。
         # 推荐从 6/12/20 逐步试；实时场景通常 8~12 已足够。
-        max_images_per_turn = _env_int("MULTIMODAL_MAX_IMAGES_PER_TURN", 5, min_value=1)
+        max_images_per_turn = _env_int("MULTIMODAL_MAX_IMAGES_PER_TURN", 10, min_value=1)
         external_images = _load_latest_task_images(limit=max_images_per_turn)
         if external_images:
             image_bytes_list.extend(external_images)
@@ -271,7 +273,13 @@ class MultimodalRestLLMStream(llm.LLMStream):
         logger.info("[LLM] 调用多模态 API，user_text=%r", user_text[:100] if user_text else "")
         result: MultimodalResult = await self._client.analyze(req)
         text = (result.text or "").strip()
-        logger.info("[LLM] API 返回: %s", text[:200] + "..." if len(text) > 200 else text)
+        if text:
+            logger.info("[LLM] API 返回: %s", text[:200] + "..." if len(text) > 200 else text)
+        else:
+            logger.warning(
+                "[LLM] API 返回文本为空（可能为厂商 content 结构、安全过滤或 OCR 无输出）；"
+                "请查看 multimodal_api 的 message_preview / finish_reason 日志。"
+            )
 
         chunk_id = f"mm_{int(time.time() * 1000)}"
         self._event_ch.send_nowait(

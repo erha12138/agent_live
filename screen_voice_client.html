@@ -84,7 +84,7 @@
           <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;">
             <div><label style="width:auto;color:#71717a;font-size:12px">屏幕</label><video id="preview" autoplay playsinline width="100%" style="min-height:120px"></video></div>
             <div><label style="width:auto;color:#71717a;font-size:12px">摄像头</label><video id="previewCamera" autoplay playsinline width="100%" style="min-height:120px" muted></video></div>
-            <div><label style="width:auto;color:#71717a;font-size:12px">本地视频</label><video id="previewVideoFile" autoplay playsinline width="100%" style="min-height:120px" muted loop></video></div>
+            <div><label style="width:auto;color:#71717a;font-size:12px">本地视频</label><video id="previewVideoFile" autoplay playsinline width="100%" style="min-height:120px" muted></video></div>
           </div>
 
           <div class="stats-panel">
@@ -157,7 +157,12 @@
               <button type="button" id="btnQaStop" disabled>停止</button>
             </div>
             <div style="font-size:12px;color:#71717a">
-              顺序：detail → temporal → semantic → counting；每题答完后等 5s。「全自动」将按 JSON 顺序匹配文件夹内 MP4 并串流，无需手动换片（需 HTTPS 或 localhost，Chrome/Edge 支持文件夹选择）。
+              顺序：detail → temporal → semantic → counting；每题答完后等 5s。「全自动」可用本地文件夹索引，或设置 <code style="font-size:11px">videoBaseUrl</code> 从 HTTP 拉 MP4（见 autopilot）。
+            </div>
+            <div style="font-size:11px;color:#71717a;margin-top:6px">
+              <b>Autopilot（无法自动点选本机路径，需同源 URL）：</b>
+              <code>?autopilot=1&amp;jsonUrl=/video_understanding_qa/qa_k700_sample.json&amp;videoBaseUrl=/k700_train/</code>
+              — 页面加载后自动连接、fetch JSON、全自动换片（视频需由同一站点提供，路径与 JSON 中 relative_path 拼接）。
             </div>
             <div id="qaStatus">未加载数据</div>
           </div>
@@ -168,7 +173,7 @@
     <!-- UMD build：把 Room / LocalParticipant 暴露到全局 LivekitClient 命名空间 -->
     <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
     <script>
-      const { Room, LocalVideoTrack } = LivekitClient;
+      const { Room, LocalVideoTrack, Track } = LivekitClient;
 
       const wsUrlEl = document.getElementById("wsUrl");
       const tokenEl = document.getElementById("token");
@@ -215,6 +220,14 @@
       const POST_ANSWER_GAP_MS = 5000;
       /** webkitdirectory 索引：normalized relative path -> File */
       let qaVideoFileMap = null;
+      /**
+       * HTTP 视频根（与 JSON 中 relative_path 拼接），用于无文件夹时的全自动。
+       * 例：videoBaseUrl=/k700_train/ 则请求 /k700_train/abseiling/xxx.mp4
+       */
+      let qaVideoBaseUrl = null;
+
+      // 当前视频段（videoN）编号：由 web_server 的 /burst_config 与 /new_video_segment 提供
+      let currentVideoSeq = null;
 
       // 页面加载时从 /logs/token.jwt 拉取 token 填入输入框
       (async function loadToken() {
@@ -234,6 +247,8 @@
       let localVideoFileSessionsStarted = 0;
       /** 已成功发送的带 round_dir 的轮次数（屏幕/摄像头等）；首段本地视频前若 >0 则先 new_video_segment，避免与 video1 下屏幕题混在同一 clip */
       let sessionBurstRoundCount = 0;
+      /** 本地视频（file）模式：当前 video 段内问答序号（用于 videoN/Q_x/qa.json 落盘） */
+      let fileQaTurnIndex = 0;
       const LOG_MAX_LINES = 400;
       const logLines = [];
       const log = (msg) => {
@@ -261,6 +276,8 @@
       let lastWidth = 0;
       let lastHeight = 0;
       let activePreviewEl = null;
+      let activeVideoSourceKind = null; // "screen" | "camera" | "file"
+      let activeVideoSwitching = false;
 
       // 用于把 WebRTC bytesSent delta 变成码率
       let lastBytesSent = null;
@@ -277,32 +294,125 @@
       let discoveredStatsLabel = null;
       let lastDiscoveryAttemptMs = 0;
 
-      // ============ WebRTC stats window capture (request ±2s) ============
-      const WEBRTC_WINDOW_SEC = 2;
+      // ============ WebRTC 网络指标连续采样 → 任务根 network_trace.jsonl ============
       const WEBRTC_SAMPLE_INTERVAL_MS = 200;
-      const WEBRTC_RING_MAX_SEC = 12; // keep a little extra to be safe
-      let webrtcRing = []; // [{ t_ms, ts, source, stats_source, outbound, inbound, transport }]
+      const NETWORK_TRACE_FLUSH_MS = 400;
+      let networkTraceQueue = [];
+      let networkTraceFlushTimer = null;
       let webrtcSamplerTimer = null;
-      let webrtcPendingCaptures = new Map(); // captureId -> { triggerMs, triggerIso, meta }
       const webrtcLastBytes = {
         outbound: new Map(), // key -> { bytes, t_ms }
         inbound: new Map(),
       };
+      /** network_trace.jsonl：按 outbound-rtp stat.id 记录各 simulcast 层上一档 bytes */
+      let networkTraceLayerLastBytes = new Map();
+      // RTCStatsReport 不可随意挂 expando（赋值 __lk_label 会抛错并被 catch 掉→永远拿不到 stats）
+      const webrtcStatsReportSource = new WeakMap();
 
       function getActiveSourceLabel() {
-        if (screenTrack) return "screen";
-        if (cameraTrack) return "camera";
-        if (videoFileTrack) return "file";
+        const source = pickAvailableActiveVideoSourceKind();
+        if (source) return source;
         return "unknown";
       }
 
+      function getVideoTrackBySourceKind(kind) {
+        if (kind === "screen") return screenTrack || null;
+        if (kind === "camera") return cameraTrack || null;
+        if (kind === "file") return videoFileTrack || null;
+        return null;
+      }
+
+      function pickAvailableActiveVideoSourceKind() {
+        if (activeVideoSourceKind && getVideoTrackBySourceKind(activeVideoSourceKind)) {
+          return activeVideoSourceKind;
+        }
+        if (videoFileTrack) return "file";
+        if (cameraTrack) return "camera";
+        if (screenTrack) return "screen";
+        return null;
+      }
+
+      function setActiveVideoSourceKind(kind) {
+        activeVideoSourceKind = kind;
+      }
+
+      /** 当前发布到房间的本地视频轨 id，用于从 getStats 中绑定正确的 outbound-rtp（换片后避免误选旧轨） */
+      function getActiveVideoMediaStreamTrackId() {
+        const source = pickAvailableActiveVideoSourceKind();
+        const track = getVideoTrackBySourceKind(source);
+        const t = track && track.mediaStreamTrack ? track.mediaStreamTrack : null;
+        return t && t.id ? String(t.id) : null;
+      }
+
+      /**
+       * 用 media-source / track 的 trackIdentifier 对齐当前 MST，得到可与 outbound-rtp 关联的 id。
+       */
+      function resolveOutboundFilterForActiveTrack(report) {
+        const mstId = getActiveVideoMediaStreamTrackId();
+        if (!mstId) return { mediaSourceId: null, trackStatsId: null };
+        let mediaSourceId = null;
+        let trackStatsId = null;
+        for (const s of reportToArray(report)) {
+          if (!s) continue;
+          const isVideo = s.kind === "video" || s.mediaType === "video";
+          if (!isVideo) continue;
+          if (s.type === "media-source" && String(s.trackIdentifier || "") === mstId) {
+            if (s.id != null) mediaSourceId = String(s.id);
+          }
+          if (s.type === "track" && String(s.trackIdentifier || "") === mstId) {
+            if (s.id != null) trackStatsId = String(s.id);
+          }
+        }
+        return { mediaSourceId, trackStatsId };
+      }
+
+      function outboundRtpMatchesActiveTrack(stat, filter) {
+        if (!filter || (!filter.mediaSourceId && !filter.trackStatsId)) return true;
+        if (filter.mediaSourceId && stat.mediaSourceId != null && String(stat.mediaSourceId) === filter.mediaSourceId) {
+          return true;
+        }
+        if (filter.trackStatsId && stat.trackId != null && String(stat.trackId) === filter.trackStatsId) {
+          return true;
+        }
+        return false;
+      }
+
       function updateActivePreview() {
-        if (screenTrack) activePreviewEl = previewEl;
-        else if (cameraTrack) activePreviewEl = previewCameraEl;
-        else if (videoFileTrack) activePreviewEl = previewVideoFileEl;
+        const source = pickAvailableActiveVideoSourceKind();
+        activeVideoSourceKind = source;
+        if (source === "screen") activePreviewEl = previewEl;
+        else if (source === "camera") activePreviewEl = previewCameraEl;
+        else if (source === "file") activePreviewEl = previewVideoFileEl;
         else activePreviewEl = null;
 
         // 若已经在统计，则重启 fallback 帧率采样器
+        if (mediaStatsTimer) startFallbackFpsSampler();
+      }
+
+      /**
+       * 重发布/切换视频轨后，outbound-rtp 的 id 与 bytesSent 与上一轨不可比；
+       * 若不重置，delta 会异常、码率与 Simulcast 层易长时间为 0。
+       */
+      function resetWebRtcBitrateStatsCaches() {
+        lastBytesSent = null;
+        lastPollNowMs = null;
+        lastBytesSentByOutboundId.clear();
+        webrtcLastBytes.outbound.clear();
+        webrtcLastBytes.inbound.clear();
+        networkTraceLayerLastBytes.clear();
+        discoveredStatsGetter = null;
+        discoveredStatsLabel = null;
+        lastDiscoveryAttemptMs = 0;
+        if (mediaStatsTimer) {
+          mediaStatsWindowStartMs = performance.now();
+          fpsSum = 0;
+          fpsCount = 0;
+          bitrateKbpsSum = 0;
+          bitrateKbpsCount = 0;
+        }
+        fallbackFramesSinceLastPoll = 0;
+        fallbackLastPollNowMs = performance.now();
+        // 换轨后重新挂 requestVideoFrameCallback，避免预览 FPS 回退长期为 0
         if (mediaStatsTimer) startFallbackFpsSampler();
       }
 
@@ -340,41 +450,80 @@
         return w > 0 && h > 0 ? { w, h } : { w: null, h: null };
       }
 
-      function extractBestOutboundVideoStat(report) {
-        if (!report) return null;
-        const candidates = [];
-        try {
-          if (typeof report.forEach === "function") {
-            report.forEach((v) => candidates.push(v));
-          } else if (typeof report.values === "function") {
-            for (const v of report.values()) candidates.push(v);
-          }
-        } catch (_) {}
-
+      function pickLargestBytesOutboundVideo(stats) {
         let best = null;
-        for (const stat of candidates) {
+        for (const stat of stats) {
           if (!stat) continue;
-          const isOutbound = stat.type === "outbound-rtp";
-          const isVideo = stat.kind === "video" || stat.mediaType === "video";
-          if (!isOutbound || !isVideo) continue;
+          if (stat.type !== "outbound-rtp") continue;
+          if (!(stat.kind === "video" || stat.mediaType === "video")) continue;
           const bytes = Number(stat.bytesSent ?? NaN);
           if (!best) best = stat;
-          if (Number.isFinite(bytes) && Number.isFinite(Number(best.bytesSent ?? NaN)) && bytes > Number(best.bytesSent)) {
+          else if (Number.isFinite(bytes) && Number.isFinite(Number(best.bytesSent ?? NaN)) && bytes > Number(best.bytesSent)) {
             best = stat;
           }
         }
+        return best;
+      }
+
+      function extractBestOutboundVideoStat(report) {
+        if (!report) return null;
+        const all = reportToArray(report);
+        const filter = resolveOutboundFilterForActiveTrack(report);
+        const filtered = [];
+        for (const stat of all) {
+          if (!stat) continue;
+          if (stat.type !== "outbound-rtp") continue;
+          if (!(stat.kind === "video" || stat.mediaType === "video")) continue;
+          if (outboundRtpMatchesActiveTrack(stat, filter)) filtered.push(stat);
+        }
+        let best = pickLargestBytesOutboundVideo(filtered);
+        if (!best && (filter.mediaSourceId || filter.trackStatsId)) {
+          best = pickLargestBytesOutboundVideo(all);
+        }
         if (!best) return null;
 
-        const id = best.id != null ? String(best.id) : null;
-        const bytesSent = best.bytesSent != null ? Number(best.bytesSent) : null;
-        const framesPerSecond = best.framesPerSecond != null ? Number(best.framesPerSecond) : null;
-        const frameWidth = best.frameWidth != null ? Number(best.frameWidth) : null;
-        const frameHeight = best.frameHeight != null ? Number(best.frameHeight) : null;
-        const codecId = best.codecId != null ? String(best.codecId) : null;
-        const rid = best.rid != null ? String(best.rid) : null;
-        const ssrc = best.ssrc != null ? Number(best.ssrc) : null;
-        const payloadType = best.payloadType != null ? Number(best.payloadType) : null;
-        return { id, bytesSent, framesPerSecond, frameWidth, frameHeight, codecId, rid, ssrc, payloadType };
+        const b = best;
+        const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+        const id = b.id != null ? String(b.id) : null;
+        return {
+          id,
+          bytesSent: b.bytesSent != null ? Number(b.bytesSent) : null,
+          headerBytesSent: num(b.headerBytesSent),
+          framesPerSecond: b.framesPerSecond != null ? Number(b.framesPerSecond) : null,
+          frameWidth: b.frameWidth != null ? Number(b.frameWidth) : null,
+          frameHeight: b.frameHeight != null ? Number(b.frameHeight) : null,
+          codecId: b.codecId != null ? String(b.codecId) : null,
+          rid: b.rid != null ? String(b.rid) : null,
+          ssrc: b.ssrc != null ? Number(b.ssrc) : null,
+          payloadType: b.payloadType != null ? Number(b.payloadType) : null,
+          active: b.active != null ? Boolean(b.active) : null,
+          mediaSourceId: b.mediaSourceId != null ? String(b.mediaSourceId) : null,
+          trackId: b.trackId != null ? String(b.trackId) : null,
+          packetsSent: num(b.packetsSent),
+          retransmittedBytesSent: num(b.retransmittedBytesSent),
+          framesEncoded: num(b.framesEncoded),
+          framesSent: num(b.framesSent),
+          keyFramesEncoded: num(b.keyFramesEncoded),
+          hugeFramesSent: num(b.hugeFramesSent),
+          totalPacketSendDelay: num(b.totalPacketSendDelay),
+          targetBitrate: num(b.targetBitrate),
+          frameBitDepth: num(b.frameBitDepth),
+          encoderImplementation: b.encoderImplementation != null ? String(b.encoderImplementation) : null,
+          powerEfficientEncoder: b.powerEfficientEncoder != null ? Boolean(b.powerEfficientEncoder) : null,
+          scalabilityMode: b.scalabilityMode != null ? String(b.scalabilityMode) : null,
+          qpSum: num(b.qpSum),
+          firCount: num(b.firCount),
+          pliCount: num(b.pliCount),
+          nackCount: num(b.nackCount),
+          retransmittedPacketsSent: num(b.retransmittedPacketsSent),
+          qualityLimitationReason: b.qualityLimitationReason != null ? String(b.qualityLimitationReason) : null,
+          qualityLimitationDurations:
+            b.qualityLimitationDurations && typeof b.qualityLimitationDurations === "object"
+              ? JSON.parse(JSON.stringify(b.qualityLimitationDurations))
+              : null,
+          qualityLimitationResolutionChanges: num(b.qualityLimitationResolutionChanges),
+          mid: b.mid != null ? String(b.mid) : null,
+        };
       }
 
       function reportToArray(report) {
@@ -385,81 +534,162 @@
             report.forEach((v) => arr.push(v));
           } else if (typeof report.values === "function") {
             for (const v of report.values()) arr.push(v);
+          } else if (typeof report[Symbol.iterator] === "function") {
+            for (const v of report) arr.push(v);
           }
         } catch (_) {}
         return arr;
       }
 
+      /**
+       * 统一 await thenable；只要得到 object 就接受（不再要求 forEach 等——部分环境报告对象在原型链上或名称被改，会误杀）。
+       */
       async function tryGetStatsFrom(fn, label) {
         try {
           if (typeof fn !== "function") return null;
-          const r = await fn();
-          if (!r) return null;
-          const ok = (typeof r.forEach === "function") || (typeof r.values === "function") || (typeof r.get === "function");
-          if (!ok) return null;
-          r.__lk_label = label; // non-standard, only for debugging
+          const r0 = fn();
+          let r = await Promise.resolve(r0);
+          if (r && typeof r.then === "function") r = await r;
+          if (r == null || typeof r !== "object") return null;
+          webrtcStatsReportSource.set(r, label);
           return r;
         } catch (_) {
           return null;
         }
       }
 
-      async function getWebRtcStatsReportForCapture() {
-        if (!room) return { report: null, statsSource: "none" };
-        const nowMs = performance.now();
-
-        // Prefer sender.getStats() for the actively published local video track.
-        // This is the most reliable way to get the outbound-rtp bytesSent that actually corresponds
-        // to the track we are sending (and avoids picking the wrong PC via reflection discovery).
+      /** PCTransport.pc 是 getter，指向底层 RTCPeerConnection */
+      function getPublisherUnderlyingPc(publisher) {
+        if (!publisher || typeof publisher !== "object") return null;
         try {
-          const pc = room?.engine?.publisher?.pc || room?.engine?.publisher?._pc;
-          const senders = pc && typeof pc.getSenders === "function" ? pc.getSenders() : [];
-          const wantTrackId =
-            (screenTrack && screenTrack.mediaStreamTrack && screenTrack.mediaStreamTrack.id) ||
-            (cameraTrack && cameraTrack.mediaStreamTrack && cameraTrack.mediaStreamTrack.id) ||
-            (videoFileTrack && videoFileTrack.mediaStreamTrack && videoFileTrack.mediaStreamTrack.id) ||
-            null;
-          let targetSender = null;
-          for (const s of senders) {
-            if (!s || !s.track || s.track.kind !== "video") continue;
-            if (wantTrackId && s.track.id === wantTrackId) { targetSender = s; break; }
-            if (!targetSender) targetSender = s;
-          }
-          if (targetSender && typeof targetSender.getStats === "function") {
-            const r = await tryGetStatsFrom(() => targetSender.getStats(), "sender.getStats");
-            if (r) return { report: r, statsSource: r.__lk_label || "sender.getStats" };
-          }
+          const pc = publisher.pc;
+          if (pc && typeof pc.getStats === "function") return pc;
         } catch (_) {}
+        try {
+          const pc = publisher._pc;
+          if (pc && typeof pc.getStats === "function") return pc;
+        } catch (_) {}
+        return null;
+      }
 
-        const eng = room?.engine;
-        const candidates = [
-          ["pc", () => room?.engine?.publisher?.pc?.getStats?.()],
-          ["publisher.getStats", () => eng?.publisher?.getStats?.()],
-          ["publisher.transport.getStats", () => eng?.publisher?.transport?.getStats?.()],
-          ["publisher.pcTransport.getStats", () => eng?.publisher?.pcTransport?.getStats?.()],
-          ["publisher.pcTransportManager.getStats", () => eng?.publisher?.pcTransportManager?.getStats?.()],
-          ["publisher._pcTransport.getStats", () => eng?.publisher?._pcTransport?.getStats?.()],
-          ["publisher._pc.getStats", () => eng?.publisher?._pc?.getStats?.()],
-          ["subscriber.getStats", () => eng?.subscriber?.getStats?.()],
-          ["subscriber.transport.getStats", () => eng?.subscriber?.transport?.getStats?.()],
-          ["subscriber.pcTransport.getStats", () => eng?.subscriber?.pcTransport?.getStats?.()],
-          ["subscriber._pcTransport.getStats", () => eng?.subscriber?._pcTransport?.getStats?.()],
-          ["subscriber._pc.getStats", () => eng?.subscriber?._pc?.getStats?.()],
-          ["engine.getStats", () => eng?.getStats?.()],
-        ];
+      function isLiveKitVideoPublication(pub, track) {
+        const k = pub?.kind;
+        const tk = track?.kind;
+        const v = Track?.Kind?.Video;
+        if (k === "video" || tk === "video") return true;
+        if (v != null && (k === v || tk === v)) return true;
+        return false;
+      }
 
-        let report = null;
-        let statsSource = "none";
-        for (const [label, thunk] of candidates) {
-          const r = await tryGetStatsFrom(() => thunk(), label);
-          if (r) {
-            report = r;
-            statsSource = r.__lk_label || label;
-            break;
+      function isBrowserVideoMediaTrack(t) {
+        return t && t.kind === "video";
+      }
+
+      /**
+       * LiveKit 发布后在 LocalTrack 上挂 RTCRtpSender。
+       * 注意：不能依赖 track.mediaStreamTrack —— 有时只有 sender.track 有值，原先 !mst 会直接 continue 导致永远 stats_source=none。
+       */
+      async function tryStatsFromPublishedVideoSenders() {
+        const lp = room?.localParticipant;
+        if (!lp) return null;
+        const wantTrackId = getActiveVideoMediaStreamTrackId();
+        const maps = [];
+        if (lp.videoTrackPublications && typeof lp.videoTrackPublications.values === "function") {
+          maps.push(lp.videoTrackPublications);
+        }
+        if (lp.trackPublications && typeof lp.trackPublications.values === "function") {
+          maps.push(lp.trackPublications);
+        }
+        const rows = [];
+        const seenSender = new Set();
+        for (const pmap of maps) {
+          for (const pub of pmap.values()) {
+            const track = pub?.track;
+            const sender = track?.sender;
+            if (!sender || typeof sender.getStats !== "function") continue;
+            if (seenSender.has(sender)) continue;
+            seenSender.add(sender);
+            const ms = sender.track || track?.mediaStreamTrack;
+            const looksVideo =
+              isLiveKitVideoPublication(pub, track) ||
+              isBrowserVideoMediaTrack(ms) ||
+              (typeof LocalVideoTrack === "function" && track instanceof LocalVideoTrack);
+            const senderTrackId = ms && ms.id ? String(ms.id) : null;
+            rows.push({ sender, looksVideo, senderTrackId });
           }
         }
+        rows.sort((a, b) => {
+          const aScore = (a.senderTrackId && wantTrackId && a.senderTrackId === wantTrackId ? 10 : 0) + (a.looksVideo ? 1 : 0);
+          const bScore = (b.senderTrackId && wantTrackId && b.senderTrackId === wantTrackId ? 10 : 0) + (b.looksVideo ? 1 : 0);
+          return bScore - aScore;
+        });
+        for (const { sender } of rows) {
+          const gs = sender.getStats;
+          const r = await tryGetStatsFrom(() => gs.call(sender), "localTrack.sender");
+          if (r) return r;
+        }
+        return null;
+      }
 
-        async function discoverStatsGetterForCapture() {
+      function getEnginePcManager(eng) {
+        if (!eng || typeof eng !== "object") return null;
+        return eng.pcManager ?? eng._pcManager ?? null;
+      }
+
+      /**
+       * 与 pollMediaStatsOnce 共用：同一套候选顺序 + discoveredStatsGetter 缓存（含 pcManager 下 PC）。
+       * 与 pollMediaStatsOnce 共用同一套 getStats 路径，保证 UI 与落盘网络 trace 一致。
+       */
+      async function resolveLiveKitStatsReport(nowMs) {
+        if (!room) return { report: null, statsSource: "none" };
+
+        async function getBestStatsReport() {
+          const eng = room?.engine;
+          const pcm = getEnginePcManager(eng);
+          const pubT = pcm?.publisher;
+          const subT = pcm?.subscriber;
+          const pubPc = getPublisherUnderlyingPc(pubT);
+          const subPc = getPublisherUnderlyingPc(subT);
+          // 0) 底层 RTCPeerConnection（比 PCTransport.getStats 更直，避免个别绑定问题）
+          const candidates = [
+            ["publisher.pc.getStats", () => (pubPc ? pubPc.getStats.call(pubPc) : null)],
+            ["subscriber.pc.getStats", () => (subPc ? subPc.getStats.call(subPc) : null)],
+            ["pcManager.publisher.getStats", () => (pubT && pubT.getStats ? pubT.getStats.call(pubT) : null)],
+            ["pcManager.subscriber.getStats", () => (subT && subT.getStats ? subT.getStats.call(subT) : null)],
+          ];
+          for (const [label, thunk] of candidates) {
+            const r = await tryGetStatsFrom(() => thunk(), label);
+            if (r) return r;
+          }
+          // 1) 已发布轨上的 sender（显式 .call(sender)）
+          const fromSender = await tryStatsFromPublishedVideoSenders();
+          if (fromSender) return fromSender;
+          // 2) 其余历史路径
+          const candidates2 = [
+            ["pcManager.publisher.pc.getStats", () => pubT?.pc?.getStats?.()],
+            ["pcManager.subscriber.pc.getStats", () => subT?.pc?.getStats?.()],
+            ["pc", () => room?.engine?.publisher?.pc?.getStats?.()],
+            ["publisher.getStats", () => eng?.publisher?.getStats?.()],
+            ["publisher.transport.getStats", () => eng?.publisher?.transport?.getStats?.()],
+            ["publisher.pcTransport.getStats", () => eng?.publisher?.pcTransport?.getStats?.()],
+            ["publisher.pcTransportManager.getStats", () => eng?.publisher?.pcTransportManager?.getStats?.()],
+            ["publisher._pcTransport.getStats", () => eng?.publisher?._pcTransport?.getStats?.()],
+            ["publisher._pc.getStats", () => eng?.publisher?._pc?.getStats?.()],
+            ["subscriber.getStats", () => eng?.subscriber?.getStats?.()],
+            ["subscriber.transport.getStats", () => eng?.subscriber?.transport?.getStats?.()],
+            ["subscriber.pcTransport.getStats", () => eng?.subscriber?.pcTransport?.getStats?.()],
+            ["subscriber._pcTransport.getStats", () => eng?.subscriber?._pcTransport?.getStats?.()],
+            ["subscriber._pc.getStats", () => eng?.subscriber?._pc?.getStats?.()],
+            ["engine.getStats", () => eng?.getStats?.()],
+          ];
+          for (const [label, thunk] of candidates2) {
+            const r = await tryGetStatsFrom(() => thunk(), label);
+            if (r) return r;
+          }
+          return null;
+        }
+
+        async function discoverStatsGetter() {
           if (nowMs - lastDiscoveryAttemptMs < 2000) return;
           lastDiscoveryAttemptMs = nowMs;
 
@@ -468,8 +698,8 @@
 
           const visited = new WeakSet();
           const queue = [{ obj: root, path: "engine", depth: 0 }];
-          const maxDepth = 5;
-          const maxNodes = 2000;
+          const maxDepth = 8;
+          const maxNodes = 4000;
           let nodes = 0;
 
           function isPcLike(o) {
@@ -477,7 +707,10 @@
             if (typeof RTCPeerConnection !== "undefined") {
               try { if (o instanceof RTCPeerConnection) return true; } catch (_) {}
             }
-            return typeof o.getStats === "function" && typeof o.getSenders === "function" && typeof o.getReceivers === "function";
+            return (
+              typeof o.getStats === "function" &&
+              (typeof o.getSenders === "function" || typeof o.getTransceivers === "function")
+            );
           }
 
           while (queue.length && nodes < maxNodes) {
@@ -487,10 +720,20 @@
             visited.add(obj);
             nodes += 1;
 
-            if ((isPcLike(obj) || typeof obj.getStats === "function") && typeof obj.getStats === "function") {
-              const getter = async () => await obj.getStats();
-              const test = await tryGetStatsFrom(getter, "discover:" + path + ".getStats");
-              if (test) {
+            if (isPcLike(obj) && typeof obj.getStats === "function") {
+              const getter = async () => await obj.getStats.call(obj);
+              const report = await tryGetStatsFrom(getter, "discover:" + path + ".getStats");
+              if (report) {
+                discoveredStatsGetter = getter;
+                discoveredStatsLabel = "discover:" + path;
+                return;
+              }
+            }
+
+            if (typeof obj.getStats === "function") {
+              const getter = async () => await obj.getStats.call(obj);
+              const report = await tryGetStatsFrom(getter, "discover:" + path + ".getStats");
+              if (report) {
                 discoveredStatsGetter = getter;
                 discoveredStatsLabel = "discover:" + path;
                 return;
@@ -498,6 +741,7 @@
             }
 
             if (depth >= maxDepth) continue;
+
             let keys = [];
             try { keys = Object.keys(obj); } catch (_) { keys = []; }
             for (const k of keys) {
@@ -511,47 +755,72 @@
           }
         }
 
+        let report = null;
+        let statsSource = "none";
+        report = await getBestStatsReport();
+        if (report) {
+          statsSource = webrtcStatsReportSource.get(report) || "pc";
+        }
+
         if (!report && !discoveredStatsGetter) {
-          await discoverStatsGetterForCapture();
+          await discoverStatsGetter();
         }
         if (!report && discoveredStatsGetter) {
           const r = await tryGetStatsFrom(discoveredStatsGetter, discoveredStatsLabel || "discover");
           if (r) {
             report = r;
-            statsSource = r.__lk_label || (discoveredStatsLabel || "discover");
+            statsSource = webrtcStatsReportSource.get(r) || (discoveredStatsLabel || "discover");
+          }
+        }
+
+        if (!report) {
+          try {
+            const pubTransport = getEnginePcManager(room?.engine)?.publisher;
+            let senders = [];
+            if (pubTransport && typeof pubTransport.getSenders === "function") {
+              senders = pubTransport.getSenders();
+            } else {
+              const pc = room?.engine?.publisher?.pc || room?.engine?.publisher?._pc;
+              senders = pc && typeof pc.getSenders === "function" ? pc.getSenders() : [];
+            }
+            if (!senders.length) {
+              const lp = room?.localParticipant;
+              const pubs = lp?.trackPublications;
+              if (pubs && typeof pubs.values === "function") {
+                for (const pub of pubs.values()) {
+                  const s = pub?.track?.sender;
+                  if (s && s.track && s.track.kind === "video") senders.push(s);
+                }
+              }
+            }
+            let targetSender = null;
+            const wantTrackId =
+              (screenTrack && screenTrack.mediaStreamTrack && screenTrack.mediaStreamTrack.id) ||
+              (cameraTrack && cameraTrack.mediaStreamTrack && cameraTrack.mediaStreamTrack.id) ||
+              (videoFileTrack && videoFileTrack.mediaStreamTrack && videoFileTrack.mediaStreamTrack.id) ||
+              null;
+            for (const s of senders) {
+              if (!s || !s.track || s.track.kind !== "video") continue;
+              if (wantTrackId && s.track.id === wantTrackId) { targetSender = s; break; }
+              if (!targetSender) targetSender = s;
+            }
+            if (targetSender && typeof targetSender.getStats === "function") {
+              const tgs = targetSender.getStats;
+              report = await tryGetStatsFrom(() => tgs.call(targetSender), "sender");
+              if (report) statsSource = webrtcStatsReportSource.get(report) || "sender";
+            }
+          } catch (_) {
+            report = null;
+            statsSource = "none";
           }
         }
 
         return { report, statsSource };
       }
 
-      function extractBestInboundVideoStat(report) {
-        if (!report) return null;
-        const candidates = [];
-        try {
-          if (typeof report.forEach === "function") report.forEach((v) => candidates.push(v));
-          else if (typeof report.values === "function") for (const v of report.values()) candidates.push(v);
-        } catch (_) {}
-        let best = null;
-        for (const stat of candidates) {
-          if (!stat) continue;
-          const isInbound = stat.type === "inbound-rtp";
-          const isVideo = stat.kind === "video" || stat.mediaType === "video";
-          if (!isInbound || !isVideo) continue;
-          const bytes = Number(stat.bytesReceived ?? NaN);
-          if (!best) best = stat;
-          if (Number.isFinite(bytes) && Number.isFinite(Number(best.bytesReceived ?? NaN)) && bytes > Number(best.bytesReceived)) {
-            best = stat;
-          }
-        }
-        if (!best) return null;
-        return {
-          id: best.id != null ? String(best.id) : null,
-          bytesReceived: best.bytesReceived != null ? Number(best.bytesReceived) : null,
-          framesPerSecond: best.framesPerSecond != null ? Number(best.framesPerSecond) : null,
-          packetsLost: best.packetsLost != null ? Number(best.packetsLost) : null,
-          jitter: best.jitter != null ? Number(best.jitter) : null, // seconds
-        };
+      async function getWebRtcStatsReportForCapture() {
+        if (!room) return { report: null, statsSource: "none" };
+        return resolveLiveKitStatsReport(performance.now());
       }
 
       function parseCandidatePairRtt(report) {
@@ -584,48 +853,164 @@
         return (delta * 8) / dtSec / 1000;
       }
 
+      function computeTraceSimulcastLayerKbps(layerStatId, bytesSent, nowMs) {
+        if (!layerStatId || bytesSent == null || !Number.isFinite(bytesSent)) return null;
+        const prev = networkTraceLayerLastBytes.get(layerStatId);
+        networkTraceLayerLastBytes.set(layerStatId, { bytes: bytesSent, t_ms: nowMs });
+        if (!prev) return null;
+        const dtSec = (nowMs - prev.t_ms) / 1000;
+        const delta = bytesSent - prev.bytes;
+        if (!(dtSec > 0) || !(delta >= 0)) return null;
+        return (delta * 8) / dtSec / 1000;
+      }
+
       async function sampleWebRtcOnce() {
         if (!room) return;
+        if (activeVideoSwitching) return;
+        const activeTrackId = getActiveVideoMediaStreamTrackId();
+        if (!activeTrackId) return;
         const nowMs = performance.now();
         const iso = new Date().toISOString();
         const { report, statsSource } = await getWebRtcStatsReportForCapture();
         const outbound = extractBestOutboundVideoStat(report);
-        const inbound = extractBestInboundVideoStat(report);
-        const { roundTripTime } = parseCandidatePairRtt(report);
+        if (!outbound) return;
+        let { roundTripTime } = parseCandidatePairRtt(report);
+        // RTCRtpSender.getStats() 往往不含 candidate-pair；补一轮 publisher 全量 stats 只取 RTT
+        if (roundTripTime == null) {
+          const pcm = getEnginePcManager(room?.engine);
+          const pubT = pcm?.publisher;
+          const pubPc = getPublisherUnderlyingPc(pubT);
+          const full = await tryGetStatsFrom(
+            () =>
+              pubPc
+                ? pubPc.getStats.call(pubPc)
+                : pubT && pubT.getStats
+                  ? pubT.getStats.call(pubT)
+                  : null,
+            "publisher.rtt",
+          );
+          if (full) {
+            const p = parseCandidatePairRtt(full);
+            if (p.roundTripTime != null) roundTripTime = p.roundTripTime;
+          }
+        }
 
-        // Use outbound-rtp stat.id as the primary key. It is stable per SSRC/RID and avoids collisions
-        // when ssrc/rid are missing (which previously forced everything into the same "out" bucket).
         const outboundKey =
           (outbound?.id ? "out:" + outbound.id : null) ||
           (outbound?.ssrc != null ? "ssrc:" + String(outbound.ssrc) : null) ||
           (outbound?.rid ? "rid:" + outbound.rid : "out");
-        const outboundKbps = outbound?.bytesSent != null ? computeBitrateKbps("outbound", outboundKey, outbound.bytesSent, nowMs) : null;
-        const inboundKey = inbound?.id || "in";
-        const inboundKbps = inbound?.bytesReceived != null ? computeBitrateKbps("inbound", inboundKey, inbound.bytesReceived, nowMs) : null;
+        const outboundKbps =
+          outbound?.bytesSent != null ? computeBitrateKbps("outbound", outboundKey, outbound.bytesSent, nowMs) : null;
+
+        let codecMime = outbound?.codecId ? findCodecMimeType(report, outbound.codecId) : null;
+        if (!codecMime && outbound?.payloadType != null) {
+          codecMime = findCodecMimeTypeByPayloadType(report, outbound.payloadType);
+        }
+
+        const transportPath = parseSelectedTransport(report);
+        const outboundLayers = parseOutboundVideoLayers(report);
+        const simulcast_layers = [];
+        for (const layer of outboundLayers) {
+          if (!layer || !layer.id) continue;
+          simulcast_layers.push({
+            rid: layer.rid,
+            outbound_rtp_id: layer.id,
+            bitrate_kbps: computeTraceSimulcastLayerKbps(layer.id, layer.bytesSent, nowMs),
+            frame_width: layer.w,
+            frame_height: layer.h,
+            bytes_sent: layer.bytesSent,
+          });
+        }
 
         const snapshot = {
           t_ms: Math.round(nowMs),
           ts: iso,
           source: getActiveSourceLabel(),
           stats_source: statsSource,
+          video_track_id: activeTrackId,
           outbound: {
             bitrate_kbps: outboundKbps,
             framesPerSecond: outbound?.framesPerSecond ?? null,
+            frame_width: outbound?.frameWidth ?? null,
+            frame_height: outbound?.frameHeight ?? null,
+            codec_mime: codecMime,
+            rid: outbound?.rid ?? null,
+            ssrc: outbound?.ssrc ?? null,
+            mid: outbound?.mid ?? null,
+            outbound_rtp_id: outbound?.id ?? null,
+            bytes_sent: outbound?.bytesSent ?? null,
+            header_bytes_sent: outbound?.headerBytesSent ?? null,
+            packets_sent: outbound?.packetsSent ?? null,
+            retransmitted_bytes_sent: outbound?.retransmittedBytesSent ?? null,
+            frames_encoded: outbound?.framesEncoded ?? null,
+            frames_sent: outbound?.framesSent ?? null,
+            key_frames_encoded: outbound?.keyFramesEncoded ?? null,
+            huge_frames_sent: outbound?.hugeFramesSent ?? null,
+            total_packet_send_delay: outbound?.totalPacketSendDelay ?? null,
+            target_bitrate_bps: outbound?.targetBitrate ?? null,
+            frame_bit_depth: outbound?.frameBitDepth ?? null,
+            encoder_implementation: outbound?.encoderImplementation ?? null,
+            power_efficient_encoder: outbound?.powerEfficientEncoder ?? null,
+            scalability_mode: outbound?.scalabilityMode ?? null,
+            qp_sum: outbound?.qpSum ?? null,
+            fir_count: outbound?.firCount ?? null,
+            pli_count: outbound?.pliCount ?? null,
+            nack_count: outbound?.nackCount ?? null,
+            retransmitted_packets_sent: outbound?.retransmittedPacketsSent ?? null,
+            quality_limitation_reason: outbound?.qualityLimitationReason ?? null,
+            quality_limitation_durations: outbound?.qualityLimitationDurations ?? null,
+            quality_limitation_resolution_changes: outbound?.qualityLimitationResolutionChanges ?? null,
+            active: outbound?.active ?? null,
+            media_source_id: outbound?.mediaSourceId ?? null,
+            track_stats_id: outbound?.trackId ?? null,
           },
-          inbound: {
-            bitrate_kbps: inboundKbps,
-            framesPerSecond: inbound?.framesPerSecond ?? null,
-            packetsLost: inbound?.packetsLost ?? null,
-            jitter: inbound?.jitter ?? null,
-          },
+          simulcast_layers,
           transport: {
             roundTripTime: roundTripTime,
+            protocol: transportPath?.protocol ?? null,
+            relay: transportPath?.isRelay ?? null,
+            local_candidate_type: transportPath?.localCandidateType ?? null,
+            remote_candidate_type: transportPath?.remoteCandidateType ?? null,
           },
         };
 
-        webrtcRing.push(snapshot);
-        const cutoffMs = nowMs - WEBRTC_RING_MAX_SEC * 1000;
-        while (webrtcRing.length && webrtcRing[0].t_ms < cutoffMs) webrtcRing.shift();
+        networkTraceQueue.push(snapshot);
+        if (!networkTraceFlushTimer) {
+          networkTraceFlushTimer = setTimeout(() => {
+            networkTraceFlushTimer = null;
+            flushNetworkTraceBatch().catch(() => {});
+          }, NETWORK_TRACE_FLUSH_MS);
+        }
+      }
+
+      async function flushNetworkTraceBatch() {
+        if (!networkTraceQueue.length) return;
+        const batch = networkTraceQueue.splice(0, networkTraceQueue.length);
+        try {
+          // 把 trace 归档到每个 videoN/ 目录：服务端据此写入 video<seq>/network_trace.jsonl
+          const video_seq = currentVideoSeq != null ? Number(currentVideoSeq) : null;
+          const resp = await fetch("/network_trace_batch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ video_seq, samples: batch }),
+          });
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || !data?.ok) {
+            log("network_trace_batch HTTP " + resp.status + " " + (data?.error || ""));
+          }
+        } catch (e) {
+          log("network_trace_batch ERROR " + (e?.message || String(e)));
+        }
+      }
+
+      async function flushNetworkTraceQueueNow() {
+        if (networkTraceFlushTimer) {
+          clearTimeout(networkTraceFlushTimer);
+          networkTraceFlushTimer = null;
+        }
+        while (networkTraceQueue.length) {
+          await flushNetworkTraceBatch();
+        }
       }
 
       function startWebRtcSampler() {
@@ -634,60 +1019,13 @@
         sampleWebRtcOnce().catch(() => {});
       }
 
-      function stopWebRtcSampler() {
+      async function stopWebRtcSampler() {
         if (webrtcSamplerTimer) clearInterval(webrtcSamplerTimer);
         webrtcSamplerTimer = null;
-        webrtcRing = [];
-        webrtcPendingCaptures.clear();
+        await flushNetworkTraceQueueNow();
         webrtcLastBytes.outbound.clear();
         webrtcLastBytes.inbound.clear();
-      }
-
-      function beginWebRtcWindowCapture(meta, triggerMsOpt) {
-        // trigger 默认当前时刻；与截帧对齐时应传入 drawImage 时的 performance.now()
-        const triggerMs = (triggerMsOpt != null && Number.isFinite(Number(triggerMsOpt))) ? Number(triggerMsOpt) : performance.now();
-        const triggerIso = new Date(performance.timeOrigin + triggerMs).toISOString();
-        const captureId = String(Math.random()).slice(2) + "_" + String(Date.now());
-        webrtcPendingCaptures.set(captureId, { triggerMs, triggerIso, meta: meta || null });
-        // 在「截帧时刻 + 2s」再落盘，保证 ring 里能覆盖 [trigger-2s, trigger+2s]
-        const delayMs = Math.max(0, triggerMs + WEBRTC_WINDOW_SEC * 1000 - performance.now());
-        setTimeout(() => finalizeWebRtcWindowCapture(captureId).catch(() => {}), delayMs);
-        return captureId;
-      }
-
-      async function finalizeWebRtcWindowCapture(captureId) {
-        const cap = webrtcPendingCaptures.get(captureId);
-        if (!cap) return;
-        webrtcPendingCaptures.delete(captureId);
-
-        await sampleWebRtcOnce().catch(() => {});
-        const startMs = cap.triggerMs - WEBRTC_WINDOW_SEC * 1000;
-        const endMs = cap.triggerMs + WEBRTC_WINDOW_SEC * 1000;
-        const windowSamples = webrtcRing.filter(s => s.t_ms >= startMs && s.t_ms <= endMs);
-
-        const payload = {
-          type: "webrtc_stats_window",
-          ts: new Date().toISOString(),
-          window_sec: WEBRTC_WINDOW_SEC,
-          sample_interval_ms: WEBRTC_SAMPLE_INTERVAL_MS,
-          trigger: { t_ms: Math.round(cap.triggerMs), ts: cap.triggerIso },
-          meta: cap.meta || null,
-          round_dir: (cap.meta && cap.meta.round_dir) ? cap.meta.round_dir : null,
-          suffix_part: (cap.meta && cap.meta.suffix_part) ? cap.meta.suffix_part : null,
-          samples: windowSamples,
-        };
-
-        try {
-          const resp = await fetch("/webrtc_stats_window", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
-          const data = await resp.json().catch(() => null);
-          log("WEBRTC_WINDOW " + (data?.ok ? ("saved " + data?.stats_path) : ("failed " + resp.status)));
-        } catch (e) {
-          log("WEBRTC_WINDOW ERROR " + (e?.message || String(e)));
-        }
+        networkTraceLayerLastBytes.clear();
       }
 
       function findCodecMimeType(report, codecId) {
@@ -786,12 +1124,14 @@
 
       function parseOutboundVideoLayers(report) {
         const stats = reportToArray(report);
+        const filter = resolveOutboundFilterForActiveTrack(report);
         const layers = [];
         for (const s of stats) {
           if (!s) continue;
           const isOutbound = s.type === "outbound-rtp";
           const isVideo = s.kind === "video" || s.mediaType === "video";
           if (!isOutbound || !isVideo) continue;
+          if (!outboundRtpMatchesActiveTrack(s, filter)) continue;
           const rid = s.rid != null ? String(s.rid).trim() : "";
           if (!rid) continue;
           const id = String(s.id || rid);
@@ -801,6 +1141,29 @@
           layers.push({ id, rid, bytesSent, w, h });
         }
         return layers;
+      }
+
+      async function waitForActiveOutboundStats(trackId, timeoutMs) {
+        if (!trackId || !room) return false;
+        const startedAt = performance.now();
+        while (performance.now() - startedAt < timeoutMs) {
+          const { report } = await getWebRtcStatsReportForCapture();
+          const currentTrackId = getActiveVideoMediaStreamTrackId();
+          if (currentTrackId !== trackId) return false;
+          const outbound = extractBestOutboundVideoStat(report);
+          // "outbound-rtp" stat 可能在真正发出第一帧前就存在（id/ssrc 不为空但 bytes/frames 仍为 0）。
+          // 这里必须等到编码/发送开始，避免触发后续 clip 抽帧时落到 0fps/占位帧。
+          const bytes = outbound?.bytesSent != null ? Number(outbound.bytesSent) : 0;
+          const framesSent = outbound?.framesSent != null ? Number(outbound.framesSent) : 0;
+          const framesEncoded = outbound?.framesEncoded != null ? Number(outbound.framesEncoded) : 0;
+          const w = outbound?.frameWidth != null ? Number(outbound.frameWidth) : null;
+          const h = outbound?.frameHeight != null ? Number(outbound.frameHeight) : null;
+          const hasResolution = (w != null && h != null && w >= 16 && h >= 16);
+          const hasActivity = (bytes > 0) || (framesSent > 0) || (framesEncoded > 0);
+          if (outbound && hasActivity && hasResolution) return true;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        return false;
       }
 
       function formatRidLayersForUi(layerStatsByRid) {
@@ -822,166 +1185,7 @@
         if (!room) return;
         const nowMs = performance.now();
 
-        async function tryGetStatsFrom(fn, label) {
-          try {
-            if (typeof fn !== "function") return null;
-            const r = await fn();
-            if (!r) return null;
-            // RTCStatsReport typically has forEach/values/get
-            const ok = (typeof r.forEach === "function") || (typeof r.values === "function") || (typeof r.get === "function");
-            if (!ok) return null;
-            r.__lk_label = label; // non-standard, just for debugging display
-            return r;
-          } catch (_) {
-            return null;
-          }
-        }
-
-        async function getBestStatsReport() {
-          const eng = room?.engine;
-          const candidates = [
-            ["pc", () => room?.engine?.publisher?.pc?.getStats?.()],
-
-            // LiveKit internal transports (names vary by version)
-            ["publisher.getStats", () => eng?.publisher?.getStats?.()],
-            ["publisher.transport.getStats", () => eng?.publisher?.transport?.getStats?.()],
-            ["publisher.pcTransport.getStats", () => eng?.publisher?.pcTransport?.getStats?.()],
-            ["publisher.pcTransportManager.getStats", () => eng?.publisher?.pcTransportManager?.getStats?.()],
-            ["publisher._pcTransport.getStats", () => eng?.publisher?._pcTransport?.getStats?.()],
-            ["publisher._pc.getStats", () => eng?.publisher?._pc?.getStats?.()],
-
-            ["subscriber.getStats", () => eng?.subscriber?.getStats?.()],
-            ["subscriber.transport.getStats", () => eng?.subscriber?.transport?.getStats?.()],
-            ["subscriber.pcTransport.getStats", () => eng?.subscriber?.pcTransport?.getStats?.()],
-            ["subscriber._pcTransport.getStats", () => eng?.subscriber?._pcTransport?.getStats?.()],
-            ["subscriber._pc.getStats", () => eng?.subscriber?._pc?.getStats?.()],
-
-            // Older patterns found in some builds
-            ["engine.getStats", () => eng?.getStats?.()],
-          ];
-
-          for (const [label, thunk] of candidates) {
-            // thunk returns a promise/report or throws; we normalize into fn to call
-            const report = await tryGetStatsFrom(() => thunk(), label);
-            if (report) return report;
-          }
-          return null;
-        }
-
-        async function discoverStatsGetter() {
-          // Throttle discovery (it's a graph walk)
-          if (nowMs - lastDiscoveryAttemptMs < 2000) return;
-          lastDiscoveryAttemptMs = nowMs;
-
-          const root = room?.engine;
-          if (!root || typeof root !== "object") return;
-
-          const visited = new WeakSet();
-          const queue = [{ obj: root, path: "engine", depth: 0 }];
-          const maxDepth = 5;
-          const maxNodes = 2000;
-          let nodes = 0;
-
-          function isPcLike(o) {
-            if (!o || typeof o !== "object") return false;
-            if (typeof RTCPeerConnection !== "undefined") {
-              try { if (o instanceof RTCPeerConnection) return true; } catch (_) {}
-            }
-            // Heuristic fallback
-            return typeof o.getStats === "function" && typeof o.getSenders === "function" && typeof o.getReceivers === "function";
-          }
-
-          while (queue.length && nodes < maxNodes) {
-            const { obj, path, depth } = queue.shift();
-            if (!obj || typeof obj !== "object") continue;
-            if (visited.has(obj)) continue;
-            visited.add(obj);
-            nodes += 1;
-
-            // 1) Prefer real PeerConnection
-            if (isPcLike(obj) && typeof obj.getStats === "function") {
-              const getter = async () => await obj.getStats();
-              const report = await tryGetStatsFrom(getter, "discover:" + path + ".getStats");
-              if (report) {
-                discoveredStatsGetter = getter;
-                discoveredStatsLabel = "discover:" + path;
-                return;
-              }
-            }
-
-            // 2) Any object that has getStats()
-            if (typeof obj.getStats === "function") {
-              const getter = async () => await obj.getStats();
-              const report = await tryGetStatsFrom(getter, "discover:" + path + ".getStats");
-              if (report) {
-                discoveredStatsGetter = getter;
-                discoveredStatsLabel = "discover:" + path;
-                return;
-              }
-            }
-
-            if (depth >= maxDepth) continue;
-
-            // Enqueue children
-            let keys = [];
-            try { keys = Object.keys(obj); } catch (_) { keys = []; }
-            for (const k of keys) {
-              if (!k) continue;
-              // Skip noisy or huge fields
-              if (k === "logger" || k === "log" || k === "_events") continue;
-              let v;
-              try { v = obj[k]; } catch (_) { continue; }
-              if (!v || typeof v !== "object") continue;
-              queue.push({ obj: v, path: path + "." + k, depth: depth + 1 });
-            }
-          }
-        }
-
-        // Best-effort report via reflection
-        let report = null;
-        let statsSource = "none";
-        report = await getBestStatsReport();
-        if (report) {
-          statsSource = report.__lk_label || "pc";
-        }
-
-        // Auto-discovery fallback (walk object graph once we have media)
-        if (!report && !discoveredStatsGetter) {
-          await discoverStatsGetter();
-        }
-        if (!report && discoveredStatsGetter) {
-          const r = await tryGetStatsFrom(discoveredStatsGetter, discoveredStatsLabel || "discover");
-          if (r) {
-            report = r;
-            statsSource = r.__lk_label || (discoveredStatsLabel || "discover");
-          }
-        }
-
-        // fallback：如果拿不到 pc.getStats()，尝试用 sender.getStats()（通常能拿到 codec/outbound-rtp）
-        if (!report) {
-          try {
-            const pc = room?.engine?.publisher?.pc || room?.engine?.publisher?._pc;
-            const senders = pc && typeof pc.getSenders === "function" ? pc.getSenders() : [];
-            let targetSender = null;
-            const wantTrackId =
-              (screenTrack && screenTrack.mediaStreamTrack && screenTrack.mediaStreamTrack.id) ||
-              (cameraTrack && cameraTrack.mediaStreamTrack && cameraTrack.mediaStreamTrack.id) ||
-              (videoFileTrack && videoFileTrack.mediaStreamTrack && videoFileTrack.mediaStreamTrack.id) ||
-              null;
-            for (const s of senders) {
-              if (!s || !s.track || s.track.kind !== "video") continue;
-              if (wantTrackId && s.track.id === wantTrackId) { targetSender = s; break; }
-              if (!targetSender) targetSender = s;
-            }
-            if (targetSender && typeof targetSender.getStats === "function") {
-              report = await targetSender.getStats();
-              statsSource = report ? "sender" : "none";
-            }
-          } catch (_) {
-            report = null;
-            statsSource = "none";
-          }
-        }
+        const { report, statsSource } = await resolveLiveKitStatsReport(nowMs);
 
         const outbound = extractBestOutboundVideoStat(report);
         const transport = parseSelectedTransport(report);
@@ -1175,8 +1379,10 @@
           try {
             const text = await reader.readAll();
             if (!text || !text.trim()) return;
-            const isAgent = participantInfo?.identity !== room?.localParticipant?.identity;
-            appendChatMessage(text.trim(), isAgent ? "agent" : "user");
+            // 仅展示「本地用户」的语音转写。Agent 的正式回复走 lk.chat（见后端 send_text），
+            // 若此处再展示 remote agent 的 transcription，会与 lk.chat 各出现一次，造成重复。
+            if (participantInfo?.identity !== room?.localParticipant?.identity) return;
+            appendChatMessage(text.trim(), "user");
           } catch (e) {
             console.warn("transcription read error:", e);
           }
@@ -1205,14 +1411,18 @@
         });
       }
 
-      function waitForNextAgentReply(timeoutMs = 180000) {
+      // 默认无限等待（不设置超时）。如需超时，传入正数毫秒。
+      function waitForNextAgentReply(timeoutMs = Infinity) {
         return new Promise((resolve, reject) => {
-          const t = setTimeout(() => {
-            if (pendingAgentReplyResolve) pendingAgentReplyResolve = null;
-            reject(new Error("等待 Agent 回复超时"));
-          }, timeoutMs);
+          let t = null;
+          if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            t = setTimeout(() => {
+              if (pendingAgentReplyResolve) pendingAgentReplyResolve = null;
+              reject(new Error("等待 Agent 回复超时"));
+            }, timeoutMs);
+          }
           pendingAgentReplyResolve = (text) => {
-            clearTimeout(t);
+            if (t) clearTimeout(t);
             resolve(text);
           };
         });
@@ -1240,9 +1450,15 @@
           const r = await fetch("/new_video_segment");
           if (r.ok) {
             const j = await r.json();
-            if (j && j.video_seq != null) log("dataset 新视频段: video" + j.video_seq);
+            if (j && j.video_seq != null) {
+              currentVideoSeq = Number(j.video_seq);
+              fileQaTurnIndex = 0;
+              log("dataset 新视频段: video" + j.video_seq);
+              return currentVideoSeq;
+            }
           }
         } catch (_) {}
+        return null;
       }
 
       async function syncBurstConfigFromServer() {
@@ -1257,6 +1473,10 @@
             const n = j && j.burst_frame_count != null ? Number(j.burst_frame_count) : NaN;
             if (Number.isFinite(n) && n >= 1) {
               burstFrameCount = Math.min(burstMaxFrames, Math.max(1, Math.floor(n)));
+            }
+            if (j && j.video_seq != null) {
+              const vs = Number(j.video_seq);
+              if (Number.isFinite(vs)) currentVideoSeq = vs;
             }
           }
         } catch (_) {}
@@ -1291,7 +1511,11 @@
           const resp = await fetch("/source_burst", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ images_base64: images_base64 }),
+            body: JSON.stringify({
+              images_base64: images_base64,
+              question_client_ts_iso: new Date(performance.timeOrigin + firstFrameTriggerMs).toISOString(),
+              question_client_perf_ms: firstFrameTriggerMs,
+            }),
           });
           const rawText = await resp.text();
           let data = null;
@@ -1374,6 +1598,19 @@
         if (!text || !room) return;
         appendChatMessage(text, "user");
         try {
+          const payload = { text };
+
+          // 需求：本地视频（file）模式下，LLM 只使用 videoN/clip/ 的固定落盘帧。
+          // 因此不再采集/上传 source_*，也不再在 videoN/Q_m 下生成 source_xx.jpg / agent_xx.jpg。
+          if (activeVideoSourceKind === "file" && currentVideoSeq != null) {
+            // 但仍要求 qa.json 落盘在 videoN/Q_x 中（且不需要 question_index.json）。
+            fileQaTurnIndex += 1;
+            payload.round_dir = "video" + String(Number(currentVideoSeq)) + "/Q_" + String(fileQaTurnIndex);
+            await room.localParticipant.sendText(JSON.stringify(payload), { topic: "lk.chat" });
+            return;
+          }
+
+          // 其它来源（screen/camera 等）仍沿用 burst→source_burst 的对齐方式
           let cap = await captureAndUploadSourceBurst();
           if (!cap) {
             log("WARN: /source_burst 未成功，回退单帧 /source_frame（仍落盘与多模态，仅 1 张图）");
@@ -1382,18 +1619,6 @@
               log("ERROR: 单帧回退也失败，本轮无画面；请检查预览是否有画面及上一条 HTTP 报错。");
             }
           }
-          if (cap && cap.round_dir != null && cap.firstFrameTriggerMs != null) {
-            beginWebRtcWindowCapture(
-              { kind: "chat", round_dir: cap.round_dir, text_len: text.length },
-              cap.firstFrameTriggerMs
-            );
-          } else if (cap && cap.suffix_part && cap.frameTriggerMs != null) {
-            beginWebRtcWindowCapture(
-              { kind: "chat", suffix_part: cap.suffix_part, text_len: text.length },
-              cap.frameTriggerMs
-            );
-          }
-          const payload = { text };
           if (cap && cap.round_dir && cap.frames && cap.frames.length) {
             payload.round_dir = cap.round_dir;
             payload.frames = cap.frames.map((f) => ({
@@ -1416,6 +1641,15 @@
         }
       }
 
+      async function sendControlPayload(obj) {
+        if (!room || !obj) return;
+        try {
+          await room.localParticipant.sendText(JSON.stringify(obj), { topic: "lk.control" });
+        } catch (e) {
+          log("WARN: lk.control 发送失败 " + (e?.message || String(e)));
+        }
+      }
+
       async function sendChatText() {
         const text = chatInputEl.value.trim();
         if (!text || !room) return;
@@ -1431,21 +1665,21 @@
         if (Array.isArray(opts) && opts.length) {
           out += "\n\nOptions:\n" + opts.map((o) => String(o)).join("\n");
         }
-        out += "\n\nAnswer with the option letter only (e.g. A) when options are given; besides give brief reason of your option.";
+        out +=
+          "\n\nWhen options are given: start with the correct option letter (e.g. \"A\"), then give a clear, substantive explanation in several sentences: " +
+          "what in the frames supports your choice, why other options are less likely, and any uncertainty. " +
+          "Do not answer with only the letter.";
         return out.trim();
       }
 
       function groupItemsByVideo(items) {
-        const map = new Map();
-        for (const it of items) {
-          const key = it.video_path || it.relative_path || "unknown";
-          if (!map.has(key)) map.set(key, []);
-          map.get(key).push(it);
-        }
-        return Array.from(map.entries()).map(([video_path, groupItems]) => ({
-          video_path,
-          relative_path: groupItems[0]?.relative_path || "",
-          items: groupItems,
+        // 不做“按视频路径合并/去重”：
+        // - 允许同一条视频在 JSON 中重复出现多次（用于重复播放/重复问答压测）
+        // - 保持输入顺序：items[0] -> 第一段视频 ... items[n-1] -> 第 n 段视频
+        return (items || []).map((it) => ({
+          video_path: it?.video_path || it?.relative_path || "unknown",
+          relative_path: it?.relative_path || "",
+          items: [it],
         }));
       }
 
@@ -1509,8 +1743,76 @@
       function refreshQaFullAutoButton() {
         const btn = document.getElementById("btnQaFullAuto");
         if (!btn) return;
-        const ok = !!(qaVideoGroups && qaVideoGroups.length && qaVideoFileMap && qaVideoFileMap.size);
+        const hasVideos =
+          (qaVideoFileMap && qaVideoFileMap.size > 0) ||
+          (typeof qaVideoBaseUrl === "string" && qaVideoBaseUrl.trim().length > 0);
+        const ok = !!(qaVideoGroups && qaVideoGroups.length && hasVideos);
         btn.disabled = !ok;
+      }
+
+      function joinMediaUrl(baseUrl, relativePath) {
+        const b = String(baseUrl || "").replace(/\/+$/, "");
+        const rel = String(relativePath || "")
+          .replace(/\\/g, "/")
+          .replace(/^\/+/, "");
+        const parts = rel.split("/").filter(Boolean);
+        if (!b || !parts.length) return "";
+        return b + "/" + parts.map(encodeURIComponent).join("/");
+      }
+
+      /** 从 HTTP(S) 拉取 MP4 并封装为 File（用于 autopilot / videoBaseUrl） */
+      async function fetchVideoFileForGroup(g, baseUrl) {
+        const rp = g.relative_path || g.items[0]?.relative_path || "";
+        const url = joinMediaUrl(baseUrl, rp);
+        if (!url) return null;
+        const r = await fetch(url, { cache: "no-store" });
+        if (!r.ok) {
+          log("QA: fetch video failed " + r.status + " " + url);
+          return null;
+        }
+        const blob = await r.blob();
+        const name = String(rp).split(/[/\\]/).filter(Boolean).pop() || "clip.mp4";
+        return new File([blob], name, { type: blob.type || "video/mp4" });
+      }
+
+      async function resolveVideoFileForGroup(g) {
+        if (qaVideoFileMap && qaVideoFileMap.size) {
+          return findFileForVideoGroup(g, qaVideoFileMap);
+        }
+        if (qaVideoBaseUrl && String(qaVideoBaseUrl).trim()) {
+          return fetchVideoFileForGroup(g, qaVideoBaseUrl);
+        }
+        return null;
+      }
+
+      function applyQaItemsFromArray(items, opts) {
+        const o = opts || {};
+        if (!items || !items.length) return false;
+        qaLoadedItems = items;
+        const grouped = groupItemsByVideo(items);
+        // 默认严格顺序播放：不再打乱视频组顺序（满足“顺序播放，禁止乱序”需求）。
+        // 如确需随机打乱，可显式传 opts.shuffle=true（例如 URL 参数 shuffle=1）。
+        qaVideoGroups = o.shuffle === true ? shuffleVideoGroupsInPlace(grouped) : grouped;
+        qaGroupIndex = 0;
+        const g0 = qaVideoGroups[0];
+        const shuffled = o.shuffle === true;
+        setQaStatus(
+          "已加载 " +
+            items.length +
+            " 条；合并为 " +
+            qaVideoGroups.length +
+            " 个视频组" +
+            (shuffled ? "（视频顺序已随机打乱）" : "（未打乱）") +
+            "。当前第 1 个：" +
+            (g0 ? g0.relative_path || g0.video_path : "")
+        );
+        const btnStart = document.getElementById("btnQaStart");
+        const btnNext = document.getElementById("btnQaNextVideo");
+        if (btnStart) btnStart.disabled = false;
+        if (btnNext) btnNext.disabled = qaVideoGroups.length <= 1;
+        refreshQaFullAutoButton();
+        log("QA: 数据就绪，视频组数=" + qaVideoGroups.length + (shuffled ? "（已打乱）" : ""));
+        return true;
       }
 
       const qaStatusEl = () => document.getElementById("qaStatus");
@@ -1542,7 +1844,7 @@
             continue;
           }
           log("QA: 发送 [" + dim + "] …");
-          const replyPromise = waitForNextAgentReply(180000);
+          const replyPromise = waitForNextAgentReply(Infinity);
           try {
             await sendChatTextPayload(prompt);
           } catch (sendErr) {
@@ -1592,8 +1894,10 @@
           log("QA: 请先加载 JSON");
           return;
         }
-        if (!qaVideoFileMap || !qaVideoFileMap.size) {
-          log("QA: 请先选择视频根目录（文件夹）以建立路径索引");
+        const hasFolder = qaVideoFileMap && qaVideoFileMap.size > 0;
+        const hasHttp = typeof qaVideoBaseUrl === "string" && qaVideoBaseUrl.trim().length > 0;
+        if (!hasFolder && !hasHttp) {
+          log("QA: 请先选择视频文件夹，或设置 qaVideoBaseUrl（URL 参数 videoBaseUrl）");
           return;
         }
         qaAbort = false;
@@ -1605,9 +1909,9 @@
             if (qaAbort) break;
             qaGroupIndex = i;
             const g = qaVideoGroups[i];
-            const file = findFileForVideoGroup(g, qaVideoFileMap);
+            const file = await resolveVideoFileForGroup(g);
             if (!file) {
-              log("QA: 未在文件夹中找到匹配文件，跳过: " + (g.relative_path || g.video_path));
+              log("QA: 无法解析视频文件，跳过: " + (g.relative_path || g.video_path));
               setQaStatus("跳过 " + (i + 1) + "/" + total + "（无匹配文件）");
               continue;
             }
@@ -1667,25 +1971,39 @@
       async function toggleScreen() {
         if (!room) return;
         if (screenTrack) {
-          room.localParticipant.unpublishTrack(screenTrack, true);
-          screenTrack = null;
-          previewEl.srcObject = null;
-          btnScreen.textContent = "共享屏幕";
-          log("已停止屏幕共享");
-          updateActivePreview();
+          activeVideoSwitching = true;
+          try {
+            await room.localParticipant.unpublishTrack(screenTrack, true);
+            screenTrack = null;
+            previewEl.srcObject = null;
+            btnScreen.textContent = "共享屏幕";
+            log("已停止屏幕共享");
+            updateActivePreview();
+            resetWebRtcBitrateStatsCaches();
+          } finally {
+            activeVideoSwitching = false;
+          }
         } else {
           log("创建屏幕分享视频轨...");
           const tracks = await room.localParticipant.createScreenTracks({ audio: false });
           for (const t of tracks) {
             if (t.kind === "video") {
-              await room.localParticipant.publishTrack(t);
-              screenTrack = t;
-              const att = t.attach();
-              previewEl.srcObject = att.srcObject;
-              previewEl.play().catch(() => {});
-              btnScreen.textContent = "停止屏幕共享";
-              log("屏幕共享已发布");
-              updateActivePreview();
+              activeVideoSwitching = true;
+              try {
+                await room.localParticipant.publishTrack(t);
+                screenTrack = t;
+                setActiveVideoSourceKind("screen");
+                const att = t.attach();
+                previewEl.srcObject = att.srcObject;
+                previewEl.play().catch(() => {});
+                btnScreen.textContent = "停止屏幕共享";
+                log("屏幕共享已发布");
+                updateActivePreview();
+                resetWebRtcBitrateStatsCaches();
+                await waitForActiveOutboundStats(getActiveVideoMediaStreamTrackId(), 3000);
+              } finally {
+                activeVideoSwitching = false;
+              }
               break;
             }
           }
@@ -1695,28 +2013,68 @@
       async function toggleCamera() {
         if (!room) return;
         if (cameraTrack) {
-          room.localParticipant.unpublishTrack(cameraTrack, true);
-          cameraTrack = null;
-          previewCameraEl.srcObject = null;
-          btnCamera.textContent = "打开摄像头";
-          log("已关闭摄像头");
-          updateActivePreview();
+          activeVideoSwitching = true;
+          try {
+            await room.localParticipant.unpublishTrack(cameraTrack, true);
+            cameraTrack = null;
+            previewCameraEl.srcObject = null;
+            btnCamera.textContent = "打开摄像头";
+            log("已关闭摄像头");
+            updateActivePreview();
+            resetWebRtcBitrateStatsCaches();
+          } finally {
+            activeVideoSwitching = false;
+          }
         } else {
           log("创建摄像头视频轨...");
           const tracks = await room.localParticipant.createTracks({ video: true, audio: false });
           for (const t of tracks) {
             if (t.kind === "video") {
-              await room.localParticipant.publishTrack(t);
-              cameraTrack = t;
-              const att = t.attach();
-              previewCameraEl.srcObject = att.srcObject;
-              previewCameraEl.play().catch(() => {});
-              btnCamera.textContent = "关闭摄像头";
-              log("摄像头已发布");
-              updateActivePreview();
+              activeVideoSwitching = true;
+              try {
+                await room.localParticipant.publishTrack(t);
+                cameraTrack = t;
+                setActiveVideoSourceKind("camera");
+                const att = t.attach();
+                previewCameraEl.srcObject = att.srcObject;
+                previewCameraEl.play().catch(() => {});
+                btnCamera.textContent = "关闭摄像头";
+                log("摄像头已发布");
+                updateActivePreview();
+                resetWebRtcBitrateStatsCaches();
+                await waitForActiveOutboundStats(getActiveVideoMediaStreamTrackId(), 3000);
+              } finally {
+                activeVideoSwitching = false;
+              }
               break;
             }
           }
+        }
+      }
+
+      async function tryEnableSvcForActiveVideo(mode = "L3T3_KEY") {
+        try {
+          if (!room) return false;
+          const sender = await getVideoSenderForActiveTrack();
+          if (!sender || typeof sender.getParameters !== "function" || typeof sender.setParameters !== "function") return false;
+          const params = sender.getParameters();
+          if (!params) return false;
+          if (!Array.isArray(params.encodings) || !params.encodings.length) params.encodings = [{}];
+          let changed = false;
+          for (const enc of params.encodings) {
+            if (!enc) continue;
+            if (enc.scalabilityMode !== mode) {
+              enc.scalabilityMode = mode;
+              changed = true;
+            }
+          }
+          if (!changed) return true;
+          await sender.setParameters(params);
+          log("SVC 已尝试启用 scalabilityMode=" + mode);
+          return true;
+        } catch (e) {
+          log("WARN: 启用 SVC 失败 " + (e?.message || String(e)));
+          return false;
         }
       }
 
@@ -1735,47 +2093,119 @@
           log("请先停止当前视频串流");
           return;
         }
-        if (videoFileTrack && o.replace) {
-          stopVideoFileStream();
+        activeVideoSwitching = true;
+        try {
+          if (videoFileTrack && o.replace) {
+            await stopVideoFileStream({ clearInput: false, suppressLog: true });
+          }
+          if (localVideoFileSessionsStarted > 0 || sessionBurstRoundCount > 0) {
+            await notifyNewVideoSegment();
+          }
+          fileQaTurnIndex = 0;
+          log("串流本地视频: " + (file.webkitRelativePath || file.name));
+          if (videoFileBlobUrl) URL.revokeObjectURL(videoFileBlobUrl);
+          videoFileBlobUrl = URL.createObjectURL(file);
+          videoFileSourceEl = document.createElement("video");
+          videoFileSourceEl.src = videoFileBlobUrl;
+          videoFileSourceEl.muted = true;
+          videoFileSourceEl.loop = false;
+          videoFileSourceEl.playsInline = true;
+          await new Promise((resolve, reject) => {
+            const done = () => resolve();
+            videoFileSourceEl.addEventListener("loadeddata", done, { once: true });
+            videoFileSourceEl.addEventListener("error", () => reject(new Error("video load error")), { once: true });
+            setTimeout(done, 1500);
+          });
+          await videoFileSourceEl.play();
+          const stream = videoFileSourceEl.captureStream ? videoFileSourceEl.captureStream() : videoFileSourceEl.mozCaptureStream?.();
+          if (!stream) {
+            log("ERROR: 当前浏览器不支持从视频元素捕获流");
+            return;
+          }
+          const mediaTrack = stream.getVideoTracks()[0];
+          if (!mediaTrack) {
+            log("ERROR: 无法获取视频轨");
+            return;
+          }
+          videoFileTrack = new LocalVideoTrack(mediaTrack, undefined, true);
+
+          // 本地视频：强制启用“Simulcast 或 SVC”之一，用于自适应网络。
+          // 策略：优先 SVC（通常需要 vp9/av1 才能生效），失败则回退 simulcast（vp8 覆盖面更广）。
+          let published = false;
+          let usedMode = "unknown";
+          try {
+            await room.localParticipant.publishTrack(videoFileTrack, { videoCodec: "vp9" });
+            published = true;
+            usedMode = "vp9";
+          } catch (e) {
+            log("WARN: vp9 发布失败，将回退 simulcast(vp8): " + (e?.message || String(e)));
+          }
+          if (published) {
+            // 尝试开启 SVC（单路可伸缩编码）；不支持则改走 simulcast
+            const svcOk = await tryEnableSvcForActiveVideo();
+            if (svcOk) {
+              usedMode = "svc(vp9)";
+            } else {
+              try {
+                // 这里切换发布模式时，绝不能 stop media track；
+                // 否则 captureStream() 生成的 MediaStreamTrack 会被停止，后续再 publish 会出现 0fps/0bytes 的“空推流”。
+                await room.localParticipant.unpublishTrack(videoFileTrack, false);
+              } catch (_) {}
+              published = false;
+              log("WARN: SVC 未生效，改用 simulcast(vp8) 发布");
+            }
+          }
+          if (!published) {
+            try {
+              await room.localParticipant.publishTrack(videoFileTrack, { simulcast: true, videoCodec: "vp8" });
+              published = true;
+              usedMode = "simulcast(vp8)";
+            } catch (e) {
+              log("WARN: simulcast(vp8) 发布也失败，最后回退默认发布: " + (e?.message || String(e)));
+              await room.localParticipant.publishTrack(videoFileTrack);
+              published = true;
+              usedMode = "default";
+            }
+          }
+          log("ENCODE: 本地视频发布模式=" + usedMode);
+          setActiveVideoSourceKind("file");
+          previewVideoFileEl.srcObject = stream;
+          previewVideoFileEl.play().catch(() => {});
+          updateActivePreview();
+          resetWebRtcBitrateStatsCaches();
+          btnVideoFile.disabled = true;
+          btnStopVideoFile.style.display = "inline-block";
+          btnStopVideoFile.disabled = false;
+          // 等待 WebRTC 真正开始编码/发送帧（避免出现 bytes=0/frames=0 的“空推流”窗口）
+          await waitForActiveOutboundStats(getActiveVideoMediaStreamTrackId(), 15000);
+          localVideoFileSessionsStarted += 1;
+          log("本地视频已发布到 LiveKit");
+
+          // 开始固定 clip 抽帧：由 agent 端按 1fps 落盘到 videoN/clip/，后续多轮提问复用
+          if (currentVideoSeq == null) await syncBurstConfigFromServer();
+          if (currentVideoSeq != null) {
+            const dur = Number.isFinite(videoFileSourceEl.duration) ? Math.ceil(videoFileSourceEl.duration) : null;
+            await sendControlPayload({ type: "video_clip_start", video_seq: Number(currentVideoSeq), duration_sec: dur });
+          }
+
+          // 视频播完后：停止写 network_trace，并通知 agent 结束/封盘 clip（允许后续继续提问但不再追加 trace/帧）
+          const onEnded = async () => {
+            try {
+              await stopWebRtcSampler();
+              if (currentVideoSeq != null) {
+                await sendControlPayload({ type: "video_clip_end", video_seq: Number(currentVideoSeq) });
+              }
+              log("本地视频播放结束：已停止 network_trace 采样（后续提问复用固定帧）");
+            } catch (_) {}
+          };
+          videoFileSourceEl.addEventListener("ended", () => onEnded().catch(() => {}), { once: true });
+
+          // 若之前因 ended 停过 sampler，这里确保“视频播的时候”网络采样是开启的
+          startWebRtcSampler();
+          // 注：SVC/Simulcast 的强制开启已在 publish 阶段处理，这里不再重复设置。
+        } finally {
+          activeVideoSwitching = false;
         }
-        if (localVideoFileSessionsStarted > 0 || sessionBurstRoundCount > 0) {
-          await notifyNewVideoSegment();
-        }
-        log("串流本地视频: " + (file.webkitRelativePath || file.name));
-        if (videoFileBlobUrl) URL.revokeObjectURL(videoFileBlobUrl);
-        videoFileBlobUrl = URL.createObjectURL(file);
-        videoFileSourceEl = document.createElement("video");
-        videoFileSourceEl.src = videoFileBlobUrl;
-        videoFileSourceEl.muted = true;
-        videoFileSourceEl.loop = true;
-        videoFileSourceEl.playsInline = true;
-        await new Promise((resolve, reject) => {
-          const done = () => resolve();
-          videoFileSourceEl.addEventListener("loadeddata", done, { once: true });
-          videoFileSourceEl.addEventListener("error", () => reject(new Error("video load error")), { once: true });
-          setTimeout(done, 1500);
-        });
-        await videoFileSourceEl.play();
-        const stream = videoFileSourceEl.captureStream ? videoFileSourceEl.captureStream() : videoFileSourceEl.mozCaptureStream?.();
-        if (!stream) {
-          log("ERROR: 当前浏览器不支持从视频元素捕获流");
-          return;
-        }
-        const mediaTrack = stream.getVideoTracks()[0];
-        if (!mediaTrack) {
-          log("ERROR: 无法获取视频轨");
-          return;
-        }
-        videoFileTrack = new LocalVideoTrack(mediaTrack, undefined, true);
-        await room.localParticipant.publishTrack(videoFileTrack);
-        previewVideoFileEl.srcObject = stream;
-        previewVideoFileEl.play().catch(() => {});
-        updateActivePreview();
-        btnVideoFile.disabled = true;
-        btnStopVideoFile.style.display = "inline-block";
-        btnStopVideoFile.disabled = false;
-        localVideoFileSessionsStarted += 1;
-        log("本地视频已发布到 LiveKit");
       }
 
       async function startVideoFileStream() {
@@ -1788,43 +2218,71 @@
         await startVideoFileStreamFromFile(file, { replace: false });
       }
 
-      function stopVideoFileStream() {
+      async function stopVideoFileStream(opts) {
+        const o = opts || {};
         if (!room || !videoFileTrack) return;
-        room.localParticipant.unpublishTrack(videoFileTrack, true);
-        videoFileTrack.stop();
+        activeVideoSwitching = true;
+        try {
+          const oldTrack = videoFileTrack;
+          const oldSourceEl = videoFileSourceEl;
+          await room.localParticipant.unpublishTrack(oldTrack, true);
+          oldTrack.stop();
+          const oldMediaTrack = oldTrack.mediaStreamTrack;
+          if (oldMediaTrack && typeof oldMediaTrack.stop === "function") {
+            try { oldMediaTrack.stop(); } catch (_) {}
+          }
+          if (oldSourceEl && oldSourceEl.srcObject && typeof oldSourceEl.srcObject.getTracks === "function") {
+            try {
+              for (const t of oldSourceEl.srcObject.getTracks()) t.stop();
+            } catch (_) {}
+          }
+        } finally {
+          videoFileTrack = null;
+        }
         videoFileTrack = null;
         previewVideoFileEl.srcObject = null;
         if (videoFileSourceEl) {
           videoFileSourceEl.pause();
           videoFileSourceEl.src = "";
         }
+        videoFileSourceEl = null;
         if (videoFileBlobUrl) {
           URL.revokeObjectURL(videoFileBlobUrl);
           videoFileBlobUrl = null;
         }
-        videoFileInput.value = "";
+        if (o.clearInput !== false) videoFileInput.value = "";
         btnVideoFile.disabled = false;
         btnStopVideoFile.style.display = "none";
         btnStopVideoFile.disabled = true;
-        log("已停止本地视频串流");
+        if (activeVideoSourceKind === "file") setActiveVideoSourceKind(null);
         updateActivePreview();
+        resetWebRtcBitrateStatsCaches();
+        if (!o.suppressLog) log("已停止本地视频串流");
+        // 停止本地视频也视为“视频段结束”：停止写 network_trace，并通知 agent 封盘 clip
+        try {
+          await stopWebRtcSampler();
+          if (currentVideoSeq != null) {
+            await sendControlPayload({ type: "video_clip_end", video_seq: Number(currentVideoSeq) });
+          }
+        } catch (_) {}
+        activeVideoSwitching = false;
       }
 
       async function disconnect() {
         try {
           if (room) {
             if (screenTrack) {
-              room.localParticipant.unpublishTrack(screenTrack, true);
+              await room.localParticipant.unpublishTrack(screenTrack, true);
               screenTrack = null;
             }
             if (cameraTrack) {
-              room.localParticipant.unpublishTrack(cameraTrack, true);
+              await room.localParticipant.unpublishTrack(cameraTrack, true);
               cameraTrack = null;
             }
-            if (videoFileTrack) stopVideoFileStream();
+            if (videoFileTrack) await stopVideoFileStream();
             log("断开房间...");
             stopMediaStats();
-            stopWebRtcSampler();
+            await stopWebRtcSampler();
             await room.disconnect();
           }
         } finally {
@@ -2012,22 +2470,8 @@
             log("QA: JSON 中需包含 items 数组或根为数组");
             return;
           }
-          qaLoadedItems = items;
-          qaVideoGroups = shuffleVideoGroupsInPlace(groupItemsByVideo(items));
-          qaGroupIndex = 0;
-          const g0 = qaVideoGroups[0];
-          setQaStatus(
-            "已加载 " +
-              items.length +
-              " 条；合并为 " +
-              qaVideoGroups.length +
-              " 个视频组（视频顺序已随机打乱）。当前第 1 个：" +
-              (g0 ? g0.relative_path || g0.video_path : "")
-          );
-          btnQaStart.disabled = false;
-          btnQaNextVideo.disabled = qaVideoGroups.length <= 1;
-          refreshQaFullAutoButton();
-          log("QA: 加载成功，视频组数=" + qaVideoGroups.length + "（组顺序已打乱，每组内仍 detail→temporal→semantic→counting）");
+          applyQaItemsFromArray(items);
+          log("QA: 每组内仍 detail→temporal→semantic→counting");
         } catch (e) {
           log("QA: 解析失败 " + (e?.message || String(e)));
         }
@@ -2067,9 +2511,10 @@
         qaVideoFolderInput.addEventListener("change", () => {
           const fl = qaVideoFolderInput.files;
           qaVideoFileMap = indexVideoFolder(fl);
+          qaVideoBaseUrl = null;
           const n = fl ? fl.length : 0;
           const nVid = qaVideoFileMap ? qaVideoFileMap.size : 0;
-          log("QA: 已索引文件夹，共 " + n + " 个文件，其中视频路径键 " + nVid + " 个");
+          log("QA: 已索引文件夹，共 " + n + " 个文件，其中视频路径键 " + nVid + " 个（已清除 HTTP videoBaseUrl）");
           setQaStatus("已选文件夹，视频路径键 " + nVid + " 个。加载 JSON 后可点「全自动」。");
           refreshQaFullAutoButton();
         });
@@ -2079,6 +2524,81 @@
           runQaFullAutoBatch().catch((e) => log("QA: " + (e?.message || String(e))));
         });
       }
+
+      /**
+       * 打开页面即跑全流程（无法程序化点击「本机路径」文件框，JSON/视频须可通过 URL fetch）。
+       * 例：http://127.0.0.1:8010/Need%20to%20read/screen_voice_client.html?autopilot=1&jsonUrl=/video_understanding_qa/qa_k700_sample.json&videoBaseUrl=/k700_train/
+       * 可选：wsUrl=、token=（URL 传 token 有泄露风险）、shuffle=1
+       */
+      async function runAutopilotFromUrl() {
+        const p = new URLSearchParams(location.search);
+        const ap = p.get("autopilot");
+        if (ap !== "1" && ap !== "true" && ap !== "yes") return;
+
+        const jsonUrl = p.get("jsonUrl") || "/video_understanding_qa/qa_k700_sample.json";
+        const vBase = (p.get("videoBaseUrl") || "").trim();
+        qaVideoBaseUrl = vBase || null;
+
+        const wu = p.get("wsUrl");
+        const tk = p.get("token");
+        if (wu) wsUrlEl.value = decodeURIComponent(wu);
+        if (tk) tokenEl.value = decodeURIComponent(tk);
+
+        log("AUTOPILOT: jsonUrl=" + jsonUrl + " videoBaseUrl=" + (qaVideoBaseUrl || "(use folder if set)") );
+
+        for (let i = 0; i < 50 && !tokenEl.value.trim(); i++) {
+          await sleep(100);
+        }
+        if (!tokenEl.value.trim()) {
+          log("AUTOPILOT: 无 token，请配置输入框、URL 参数 token= 或提供 /logs/token.jwt");
+          setQaStatus("Autopilot 中止：缺少 token");
+          return;
+        }
+
+        try {
+          await connect();
+        } catch (e) {
+          log("AUTOPILOT: 连接失败 " + (e?.message || String(e)));
+          return;
+        }
+        await sleep(400);
+
+        let data;
+        try {
+          const res = await fetch(jsonUrl, { cache: "no-store" });
+          if (!res.ok) {
+            log("AUTOPILOT: 拉取 JSON 失败 HTTP " + res.status + " " + jsonUrl);
+            return;
+          }
+          data = await res.json();
+        } catch (e) {
+          log("AUTOPILOT: JSON 解析失败 " + (e?.message || String(e)));
+          return;
+        }
+
+        const items = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : null;
+        if (!items || !items.length) {
+          log("AUTOPILOT: JSON 无有效 items");
+          return;
+        }
+        // 默认顺序播放；只有显式传 shuffle=1/true 才会随机打乱视频组顺序
+        const shuffle = p.get("shuffle") === "1" || p.get("shuffle") === "true";
+        applyQaItemsFromArray(items, { shuffle });
+
+        const hasFolder = qaVideoFileMap && qaVideoFileMap.size > 0;
+        if (!hasFolder && !qaVideoBaseUrl) {
+          log("AUTOPILOT: 需要 videoBaseUrl= 指向可 fetch 的视频根路径，或先手动选文件夹再刷新带 autopilot（仅连房间+拉 JSON）");
+          setQaStatus("Autopilot: JSON 已加载，请设 videoBaseUrl 或选视频文件夹后点「全自动」");
+          return;
+        }
+
+        setQaStatus("Autopilot: 开始全自动…");
+        await runQaFullAutoBatch();
+      }
+
+      window.addEventListener("load", () => {
+        runAutopilotFromUrl().catch((e) => log("AUTOPILOT: " + (e?.message || String(e))));
+      });
     </script>
   </body>
 </html>

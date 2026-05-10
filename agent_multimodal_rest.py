@@ -33,6 +33,7 @@ import sys
 import time
 import os
 from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterable
 import threading
 from pathlib import Path
 import subprocess
@@ -40,6 +41,7 @@ import threading
 from typing import Any
 
 from dotenv import load_dotenv
+import re
 
 from livekit import rtc
 from livekit.agents import (
@@ -55,12 +57,29 @@ from livekit.agents.voice.events import (
     UserInputTranscribedEvent,
 )
 from livekit.agents.voice import VoiceActivityVideoSampler
+from livekit.agents.voice.agent import ModelSettings
 from livekit.plugins import silero
 
 load_dotenv()
 
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+# 与下方 stream_index 专用 logger 共用同一路径（需在首次截断时使用）
+_STREAM_INDEX_LOG_PATH = LOG_DIR / "agent_multimodal_rest_stream_index.log"
+
+
+def _truncate_agent_log_files_on_new_process() -> None:
+    """新进程首次配置 split 日志时清空三个文件，再追加写入（与 RotatingFileHandler 配合）。"""
+    for p in (
+        LOG_DIR / "agent_multimodal_rest.log",
+        LOG_DIR / "agent_multimodal_rest_err.log",
+        _STREAM_INDEX_LOG_PATH,
+    ):
+        try:
+            p.write_text("", encoding="utf-8")
+        except OSError:
+            pass
 
 
 class _MaxLevelFilter(logging.Filter):
@@ -85,6 +104,25 @@ class _MinLevelFilter(logging.Filter):
         return record.levelno >= self._min_level
 
 
+class _DropNoisyLivekitMemoryWarning(logging.Filter):
+    """
+    livekit-agents 会周期性打印 'process memory usage is high' 的 WARNING。
+    在本项目的容器/cgroup 环境下，这条告警非常容易触发且噪声大，但并不等价于整机内存不足。
+    这里仅静音这一条，避免刷屏；其它 WARNING/ERROR 不受影响。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if record.levelno == logging.WARNING and record.name.startswith("livekit.agents"):
+                msg = record.getMessage()
+                if "process memory usage is high" in msg:
+                    return False
+        except Exception:
+            # 安全起见：过滤器出错时不阻断日志
+            return True
+        return True
+
+
 def _build_split_file_handlers() -> tuple[RotatingFileHandler, RotatingFileHandler]:
     formatter = logging.Formatter("%(asctime)s %(levelname)s:%(name)s:%(message)s")
 
@@ -96,6 +134,7 @@ def _build_split_file_handlers() -> tuple[RotatingFileHandler, RotatingFileHandl
     )
     normal_handler.setLevel(logging.DEBUG)
     normal_handler.addFilter(_MaxLevelFilter(logging.WARNING))
+    normal_handler.addFilter(_DropNoisyLivekitMemoryWarning())
     normal_handler.setFormatter(formatter)
 
     error_handler = RotatingFileHandler(
@@ -119,6 +158,8 @@ def _setup_global_logging() -> None:
     root = logging.getLogger()
     if getattr(root, "_configured_multimodal_split", False):
         return
+
+    _truncate_agent_log_files_on_new_process()
 
     # Clear default handlers to avoid duplicate output from root logger.
     for h in list(root.handlers):
@@ -229,29 +270,37 @@ def _env_int(name: str, default: int, min_value: int = 1) -> int:
 # 经验范围通常在 0.2 ~ 0.5 之间，默认 0.35。
 _SCENE_THRESHOLD = _env_float("MULTIMODAL_SCENE_THRESHOLD", 0.35)
 
-    # 每轮请求最多注入多少张图给多模态模型（与 Q_n/ 内 agent_*.jpg 数量一致）。默认 5。
-_MAX_IMAGES_PER_TURN = _env_int("MULTIMODAL_MAX_IMAGES_PER_TURN", 5, min_value=1)
+# 每轮请求最多注入多少张图给多模态模型（与 Q_n/ 内 agent_*.jpg 数量一致）。默认 10。
+_MAX_IMAGES_PER_TURN = _env_int("MULTIMODAL_MAX_IMAGES_PER_TURN", 10, min_value=1)
 
 # 单次用户请求截帧数量（与客户端 /source_burst 一致）
 _BURST_FRAME_COUNT = _env_int("MULTIMODAL_BURST_FRAME_COUNT", 5, min_value=1)
 
-# 限制送入 ffmpeg 的帧频（秒）。值越大，CPU/IO 压力越低，队列越不容易拥堵。
-# 这里控制的是“喂给 ffmpeg 的频率”，不是最终落图数量（落图仍由 scene 阈值决定）。
-# 多帧对齐需要更密的旁路缓冲；默认 0（每帧都进缓冲），可按 CPU 调到 0.05～0.5
-_FRAME_SUBMIT_INTERVAL_SEC = _env_float("MULTIMODAL_FRAME_SUBMIT_INTERVAL_SEC", 0.0)
+# 限制把视频帧“转成 JPEG 并写入旁路缓冲”的频率（秒）。
+# 你当前的目标是 file 模式下只做固定 clip 抽帧（默认 1fps），并且不再做 burst 对齐，
+# 因此默认改为 1.0s（每秒最多 1 帧）以显著降低内存/CPU。
+# 如需恢复更密的对齐缓存，可通过环境变量调小（例如 0.05～0.5）。
+_FRAME_SUBMIT_INTERVAL_SEC = _env_float("MULTIMODAL_FRAME_SUBMIT_INTERVAL_SEC", 1.0)
 
 _SYNC_MAX_DRIFT_US = _env_int("MULTIMODAL_SYNC_MAX_DRIFT_US", 250_000, min_value=1)
-_SYNC_KEEP_TS_WINDOW_SEC = _env_float("MULTIMODAL_SYNC_KEEP_TS_WINDOW_SEC", 6.0)
+# 旁路 JPEG 缓冲保留窗口（秒）。
+# 旧逻辑为 burst 对齐保留更长窗口；当前默认改为更小窗口以减少内存占用。
+_SYNC_KEEP_TS_WINDOW_SEC = _env_float("MULTIMODAL_SYNC_KEEP_TS_WINDOW_SEC", 2.0)
 
 _STREAM_METRICS_WINDOW_SEC = max(
     0.5, _env_float("MULTIMODAL_STREAM_INDEX_WINDOW_SEC", 1.0)
 )
 
-# 只用于“流媒体统计指标”的文件：保证写入内容单一。
-_STREAM_INDEX_LOG_PATH = LOG_DIR / "agent_multimodal_rest_stream_index.log"
-with _STREAM_INDEX_LOG_PATH.open("w", encoding="utf-8"):
-    pass
+# 固定视频 clip 抽帧（用于 6~10s 视频：每秒一帧，落盘一次后复用）
+_CLIP_FPS = max(0.1, _env_float("MULTIMODAL_CLIP_FPS", 1.0))
+_CLIP_DEFAULT_MAX_SEC = _env_int("MULTIMODAL_CLIP_MAX_SECONDS", 10, min_value=1)
+_CLIP_DIRNAME = (os.getenv("MULTIMODAL_CLIP_DIRNAME") or "clip").strip() or "clip"
 
+# 丢弃异常小视频帧，避免落盘 8x8 等占位图导致多模态 API 400。
+# 如确实需要处理小分辨率视频，可通过环境变量调低。
+_MIN_FRAME_EDGE = _env_int("MULTIMODAL_MIN_FRAME_EDGE", 64, min_value=1)
+
+# stream_index 文件在 _truncate_agent_log_files_on_new_process() 中已随主进程日志一并清空。
 
 def _remove_handlers_pointing_to(path: Path) -> None:
     """
@@ -373,6 +422,92 @@ class _StreamIndexAggregator:
         self._reset(wall_end, now_mono)
 
 
+class _ClipFrameRecorder:
+    """
+    固定频率（默认 1fps）从 _FrameBuffer 的“最近一帧 JPEG”落盘到 videoN/clip/agent_00.jpg...
+    - 只录一次：录完 duration_sec（或达到 max_sec）后停止
+    - 后续用户提问只复用这些固定落盘图片，保证输入一致性
+    """
+
+    def __init__(self, *, clip_dir: Path, fps: float, max_sec: int) -> None:
+        self._clip_dir = clip_dir
+        self._fps = max(0.1, float(fps))
+        self._max_sec = max(1, int(max_sec))
+        self._task: asyncio.Task[None] | None = None
+        self._stop_evt = asyncio.Event()
+        self._done_evt = asyncio.Event()
+        self._started = False
+        self._duration_sec: int | None = None
+        self._saved = 0
+        self._lock = asyncio.Lock()
+
+        # must be injected by caller: () -> bytes|None
+        self._get_latest_jpeg = None
+
+    @property
+    def done_event(self) -> asyncio.Event:
+        return self._done_evt
+
+    @property
+    def is_done(self) -> bool:
+        return self._done_evt.is_set()
+
+    @property
+    def saved_count(self) -> int:
+        return self._saved
+
+    @property
+    def duration_sec(self) -> int | None:
+        return self._duration_sec
+
+    async def start(self, *, duration_sec: int | None) -> None:
+        async with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._duration_sec = int(duration_sec) if duration_sec and duration_sec > 0 else None
+            self._clip_dir.mkdir(parents=True, exist_ok=True)
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self._stop_evt.set()
+        t = self._task
+        if t is not None:
+            with contextlib.suppress(Exception):
+                await t
+
+    def _target_frames(self) -> int:
+        sec = self._duration_sec if self._duration_sec is not None else self._max_sec
+        n = int(round(sec * self._fps))
+        return max(1, n)
+
+    async def _run(self) -> None:
+        try:
+            interval = 1.0 / self._fps
+            target = self._target_frames()
+            idx = 0
+            loop = asyncio.get_running_loop()
+            while (not self._stop_evt.is_set()) and idx < target:
+                getter = self._get_latest_jpeg
+                jpeg = getter() if callable(getter) else None
+                if jpeg:
+                    out_path = self._clip_dir / f"agent_{idx:02d}.jpg"
+
+                    def _write_file() -> None:
+                        out_path.write_bytes(jpeg)
+
+                    await loop.run_in_executor(None, _write_file)
+                    self._saved += 1
+                    idx += 1
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("clip recorder failed: %s", self._clip_dir)
+        finally:
+            self._done_evt.set()
+
+
 def _resolve_stt():
     if _USE_OPENAI_VOICE:
         try:
@@ -481,6 +616,13 @@ class FFmpegSceneFrameExtractor:
 
     def submit_frame(self, frame, *, timestamp_us: int | None = None) -> None:  # noqa: ANN001
         if (not self._running) or self._proc is None or self._proc.stdin is None:
+            return
+        try:
+            w = int(getattr(frame, "width", 0) or 0)
+            h = int(getattr(frame, "height", 0) or 0)
+        except Exception:
+            w, h = 0, 0
+        if w < _MIN_FRAME_EDGE or h < _MIN_FRAME_EDGE:
             return
         now = time.monotonic()
         if self._submit_interval_sec > 0 and (now - self._last_submit_ts) < self._submit_interval_sec:
@@ -636,6 +778,28 @@ class FFmpegSceneFrameExtractor:
                     self._proc.kill()
         logger.info("ffmpeg 场景抽帧已停止，输出目录: %s", self._out_dir)
 
+
+class _MultimodalRestAgent(Agent):
+    """
+    未配置 AgentSession 的 `tts=` 时，部分管线仍会调用 `tts_node`；默认实现会直接 raise。
+    覆盖为：无 TTS 时耗尽上游文本流（避免 tee 阻塞）、不产出音频帧。
+    与 `session.output.set_audio_enabled(False)`、`RoomOptions(audio_output=False)` 互为双保险。
+    """
+
+    async def tts_node(
+        self,
+        text: AsyncIterable[str],
+        model_settings: ModelSettings,
+    ) -> AsyncGenerator[rtc.AudioFrame, None]:
+        activity = self._get_activity_or_raise()
+        if activity.tts is not None:
+            async for frame in Agent.default.tts_node(self, text, model_settings):
+                yield frame
+            return
+        async for _ in text:
+            pass
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
     from providers.multimodal_llm import MultimodalRestLLM
@@ -656,21 +820,28 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # 把“当前任务的图片目录”写入环境变量，供 LLM 侧在同进程内读取。
     # 默认 dataset/<run_id>/；多图一轮为子目录 videoN/Q_m/（与 web /source_burst 一致；
-    # source_00..、agent_00..、webrtc_stats.json、qa.json）。换本地视频时由浏览器调 /new_video_segment。
+    # source_00..、agent_00..、question_index.json、qa.json；全会话网络采样在任务根 network_trace.jsonl）。
+    # 换本地视频时由浏览器调 /new_video_segment。
     os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(task_img_dir)
     os.environ["MULTIMODAL_CURRENT_TASK_IMG_DIR"] = str(task_img_dir)
     # 告诉 LLM 每轮最多注入几张图，避免一次性送图过多导致成本飙升。
     os.environ["MULTIMODAL_MAX_IMAGES_PER_TURN"] = str(_MAX_IMAGES_PER_TURN)
 
-    # 将「带 suffix_part 的用户轮次」与下一条 assistant 回复配对，落盘 qa_<suffix>.json（与 source_/agent_/webrtc_stats_ 同名后缀）。
+    # 将用户轮次与下一条 assistant 回复配对后落盘：round_dir → .../qa.json；suffix_part → qa_<suffix>.json；
+    # videoN/clip（纯文本复用 clip）→ videoN/clip/qa.json（turns 数组按轮追加）。
     _qa_pending_lock = threading.Lock()
     _qa_pending_turns: deque[dict[str, Any]] = deque()
+
+    def _is_video_clip_round_dir(rd: str) -> bool:
+        """dataset/<run>/videoN/clip/ — 纯文本复用 clip 帧时的 qa 落盘目录。"""
+        s = (rd or "").strip().replace("\\", "/")
+        return bool(re.match(rf"^video\d+/{re.escape(_CLIP_DIRNAME)}$", s))
 
     def _write_qa_json(turn: dict[str, Any], assistant_reply: str) -> None:
         task_base = Path(turn["task_dir"])
         round_dir = (turn.get("round_dir") or "").strip()
         suffix = (turn.get("suffix_part") or "").strip()
-        if round_dir:
+        if round_dir and _is_video_clip_round_dir(round_dir):
             td = task_base / round_dir
             try:
                 td.mkdir(parents=True, exist_ok=True)
@@ -678,24 +849,91 @@ async def entrypoint(ctx: JobContext) -> None:
                 logger.exception("qa mkdir failed: %s", td)
                 return
             out_path = td / "qa.json"
-            n = int(turn.get("agent_frames_total") or turn.get("burst_frame_count") or _BURST_FRAME_COUNT)
-            related: dict[str, Any] = {
-                "q_folder": round_dir,
-                "webrtc_stats": "webrtc_stats.json",
-            }
-            for i in range(n):
-                key = f"{i:02d}"
-                related[f"source_{key}"] = f"source_{key}.jpg"
-                related[f"agent_{key}"] = f"agent_{key}.jpg"
-            payload: dict[str, Any] = {
-                "round_dir": round_dir,
+            related_files: dict[str, Any] = {}
+            try:
+                for p in sorted(td.iterdir()):
+                    if not p.is_file():
+                        continue
+                    name = p.name
+                    if name.startswith("agent_") and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                        stem = name.rsplit(".", 1)[0]
+                        related_files[stem] = name
+                    elif name.startswith("source_") and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                        stem = name.rsplit(".", 1)[0]
+                        related_files[stem] = name
+            except Exception:
+                logger.exception("qa list clip dir failed: %s", td)
+            new_turn: dict[str, Any] = {
                 "user_question": turn.get("user_text", ""),
                 "assistant_reply": assistant_reply,
-                "agent_frames_saved": int(turn.get("agent_frames_saved", 0)),
-                "agent_frames_total": int(turn.get("agent_frames_total", n)),
-                "related_files": related,
+                "agent_frames_in_clip": _count_agent_jpegs_in_dir(td),
+                "related_files": related_files,
+                # trace 文件位于 videoN/network_trace.jsonl（与 clip 同级目录）
+                "network_trace_file": "../network_trace.jsonl",
                 "recorded_at": datetime.now().isoformat(timespec="seconds"),
             }
+            turns: list[dict[str, Any]] = []
+            if out_path.exists():
+                try:
+                    prev = json.loads(out_path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict):
+                        t = prev.get("turns")
+                        if isinstance(t, list):
+                            turns = [x for x in t if isinstance(x, dict)]
+                        elif prev.get("user_question") is not None or prev.get("assistant_reply") is not None:
+                            turns = [prev]
+                except Exception:
+                    logger.exception("qa read existing clip qa.json failed: %s", out_path)
+            turns.append(new_turn)
+            payload: dict[str, Any] = {
+                "round_dir": round_dir,
+                "network_trace_file": "../network_trace.jsonl",
+                "turns": turns,
+            }
+        elif round_dir:
+            td = task_base / round_dir
+            try:
+                td.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                logger.exception("qa mkdir failed: %s", td)
+                return
+            out_path = td / "qa.json"
+            agent_total = int(turn.get("agent_frames_total") or 0)
+            agent_saved = int(turn.get("agent_frames_saved") or 0)
+
+            # 支持“clip-only 问答”：前端不再上传/落盘 source_xx/agent_xx，也不再写 question_index.json。
+            # 这种情况下 round_dir 是 videoN/Q_x，但送入 LLM 的图片来自 videoN/clip/。
+            if agent_total <= 0 and agent_saved <= 0:
+                payload = {
+                    "round_dir": round_dir,
+                    "user_question": turn.get("user_text", ""),
+                    "assistant_reply": assistant_reply,
+                    "images_source": "video_clip",
+                    "clip_dir": f"../{_CLIP_DIRNAME}",
+                    "network_trace_file": "../network_trace.jsonl",
+                    "recorded_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            else:
+                # 兼容旧逻辑：source_burst / 对齐帧落盘
+                n = int(turn.get("agent_frames_total") or turn.get("burst_frame_count") or _BURST_FRAME_COUNT)
+                related: dict[str, Any] = {
+                    "q_folder": round_dir,
+                    "question_index": "question_index.json",
+                }
+                for i in range(n):
+                    key = f"{i:02d}"
+                    related[f"source_{key}"] = f"source_{key}.jpg"
+                    related[f"agent_{key}"] = f"agent_{key}.jpg"
+                payload = {
+                    "round_dir": round_dir,
+                    "user_question": turn.get("user_text", ""),
+                    "assistant_reply": assistant_reply,
+                    "agent_frames_saved": agent_saved,
+                    "agent_frames_total": int(turn.get("agent_frames_total", n)),
+                    "network_trace_file": "../network_trace.jsonl",
+                    "related_files": related,
+                    "recorded_at": datetime.now().isoformat(timespec="seconds"),
+                }
         elif suffix:
             td = task_base
             try:
@@ -713,8 +951,9 @@ async def entrypoint(ctx: JobContext) -> None:
                 "related_files": {
                     "source_image": f"source_{suffix}.jpg",
                     "agent_image": f"agent_{suffix}.jpg",
-                    "webrtc_stats": f"webrtc_stats_{suffix}.json",
                 },
+                # 兼容字段：该模式下 trace 位置不固定（通常不用）
+                "network_trace_file": "network_trace.jsonl",
                 "recorded_at": datetime.now().isoformat(timespec="seconds"),
             }
         else:
@@ -733,6 +972,8 @@ async def entrypoint(ctx: JobContext) -> None:
             self._ts_lock = threading.Lock()
             # (wallclock_ms, receive_mono, jpeg_bytes)
             self._jpegs: deque[tuple[int, float, bytes]] = deque()
+            self._latest_jpeg: bytes | None = None
+            self._latest_mono: float | None = None
 
         def submit_frame(self, frame: rtc.VideoFrame, *, timestamp_us: int | None) -> None:
             now = time.monotonic()
@@ -740,6 +981,13 @@ async def entrypoint(ctx: JobContext) -> None:
                 return
             self._last_submit_ts = now
             _ = timestamp_us  # unused: we align by wallclock_ms
+            try:
+                w0 = int(getattr(frame, "width", 0) or 0)
+                h0 = int(getattr(frame, "height", 0) or 0)
+            except Exception:
+                w0, h0 = 0, 0
+            if w0 < _MIN_FRAME_EDGE or h0 < _MIN_FRAME_EDGE:
+                return
             try:
                 from PIL import Image
                 import io
@@ -758,12 +1006,31 @@ async def entrypoint(ctx: JobContext) -> None:
                 jpeg_bytes = buf.getvalue()
                 wall_ms = int(time.time() * 1000)
                 with self._ts_lock:
+                    # 保留 latest 用于 clip 录制（1fps 落盘），避免必须扫描 deque 才能取到最近帧
+                    self._latest_jpeg = jpeg_bytes
+                    self._latest_mono = now
                     self._jpegs.append((wall_ms, now, jpeg_bytes))
                     cutoff = now - self._keep_window_sec
                     while self._jpegs and self._jpegs[0][1] < cutoff:
                         self._jpegs.popleft()
             except Exception:
                 logger.exception("buffer submit_frame encode failed")
+
+        def reset_segment(self) -> None:
+            """开始新视频段前清空缓存，避免复用上一段最后一帧造成 clip 首帧错位。"""
+            with self._ts_lock:
+                self._jpegs.clear()
+                self._latest_jpeg = None
+                self._latest_mono = None
+
+        def latest_jpeg_after(self, mono_threshold: float) -> bytes | None:
+            """只返回在 mono_threshold 之后收到的最新帧（用于 clip 首帧对齐）。"""
+            with self._ts_lock:
+                if self._latest_jpeg is None or self._latest_mono is None:
+                    return None
+                if self._latest_mono < mono_threshold:
+                    return None
+                return self._latest_jpeg
 
         def persist_near_server_recv_ms(
             self,
@@ -800,6 +1067,143 @@ async def entrypoint(ctx: JobContext) -> None:
         # 为了更容易命中“同一帧”，建议把 submit_interval 设小或 0（代价：CPU/IO 更高）
         submit_interval_sec=_FRAME_SUBMIT_INTERVAL_SEC,
     )
+
+    # videoN 的 clip 录制器：每段视频只录一次，供后续多轮提问复用
+    clip_recorders: dict[int, _ClipFrameRecorder] = {}
+    current_video_seq: int | None = None
+
+    def _video_seq_from_round_dir(round_dir: str) -> int | None:
+        m = re.match(r"^video(\d+)(/|$)", (round_dir or "").strip())
+        if not m:
+            return None
+        try:
+            return int(m.group(1))
+        except Exception:
+            return None
+
+    def _clip_dir_for_video_seq(video_seq: int) -> Path:
+        return (task_img_dir / f"video{video_seq}" / _CLIP_DIRNAME).resolve()
+
+    def _clip_has_any_frames(clip_dir: Path) -> bool:
+        try:
+            for p in clip_dir.iterdir():
+                if p.is_file() and p.name.startswith("agent_") and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _count_agent_jpegs_in_dir(d: Path) -> int:
+        n = 0
+        try:
+            for p in d.iterdir():
+                if p.is_file() and p.name.startswith("agent_") and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                    n += 1
+        except Exception:
+            return 0
+        return n
+
+    def _find_latest_clip_dir() -> Path | None:
+        """
+        best-effort: 在当前 task_img_dir 下扫描 video*/clip，找到“最新一个”且含 agent_*.jpg 的目录。
+        用于：即使 lk.control 丢失/重连，也能在本会话后续问题持续复用同一批 clip 帧。
+        """
+        try:
+            best_seq = None
+            best_dir: Path | None = None
+            for p in task_img_dir.iterdir():
+                if not p.is_dir():
+                    continue
+                m = re.match(r"^video(\d+)$", p.name)
+                if not m:
+                    continue
+                try:
+                    seq = int(m.group(1))
+                except Exception:
+                    continue
+                cd = (p / _CLIP_DIRNAME).resolve()
+                if cd.exists() and _clip_has_any_frames(cd):
+                    if best_seq is None or seq > best_seq:
+                        best_seq = seq
+                        best_dir = cd
+            return best_dir
+        except Exception:
+            return None
+
+    def _frame_buffer_get_latest_jpeg() -> bytes | None:
+        # 取“最近一帧 JPEG”作为 1fps 固定抽帧来源
+        with frame_buffer._ts_lock:  # noqa: SLF001
+            return frame_buffer._latest_jpeg  # noqa: SLF001
+
+    async def _ensure_clip_recording_started(video_seq: int, *, duration_sec: int | None) -> _ClipFrameRecorder:
+        rec = clip_recorders.get(video_seq)
+        if rec is None:
+            rec = _ClipFrameRecorder(
+                clip_dir=_clip_dir_for_video_seq(video_seq),
+                fps=_CLIP_FPS,
+                max_sec=_CLIP_DEFAULT_MAX_SEC,
+            )
+            clip_recorders[video_seq] = rec
+        # 关键：clip 录制应只使用“本段开始后”收到的帧，避免首帧被上一段尾帧污染
+        start_mono = time.monotonic()
+        rec._get_latest_jpeg = (  # type: ignore[assignment]
+            lambda sm=start_mono: frame_buffer.latest_jpeg_after(sm)
+        )
+        await rec.start(duration_sec=duration_sec)
+        return rec
+
+    # 仅用于控制：客户端在本地视频开始/结束时发送 lk.control JSON，不触发 LLM
+    def _lk_control_text_handler(text_reader, participant_identity: str) -> None:
+        async def _process() -> None:
+            try:
+                raw = (await text_reader.read_all()).strip()
+                if not raw:
+                    return
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    return
+                t = str(payload.get("type") or "").strip()
+                if t == "video_clip_start":
+                    vs = payload.get("video_seq")
+                    if not isinstance(vs, int):
+                        return
+                    nonlocal current_video_seq
+                    current_video_seq = vs
+                    # 新段开始：先清空帧缓存，避免 clip 首帧错位为上一段最后一帧
+                    frame_buffer.reset_segment()
+                    dur = payload.get("duration_sec")
+                    duration_sec = int(dur) if isinstance(dur, (int, float)) else None
+                    rec = await _ensure_clip_recording_started(vs, duration_sec=duration_sec)
+                    # 关键：即使后续 lk.chat 没带 round_dir（比如前端不再发 /source_burst），
+                    # 也要让 LLM 能从 clip 目录注入固定落盘帧。
+                    os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(_clip_dir_for_video_seq(vs))
+                    logger.info(
+                        "[clip] start video%d duration=%s fps=%.2f dir=%s",
+                        vs,
+                        duration_sec,
+                        _CLIP_FPS,
+                        _clip_dir_for_video_seq(vs),
+                    )
+                    _ = rec
+                elif t == "video_clip_end":
+                    vs = payload.get("video_seq")
+                    if not isinstance(vs, int):
+                        return
+                    rec = clip_recorders.get(vs)
+                    if rec is not None and not rec.is_done:
+                        await rec.stop()
+                    # end 时也维持指向 clip（方便“播完后继续问”）
+                    os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(_clip_dir_for_video_seq(vs))
+                    logger.info(
+                        "[clip] end video%d saved=%d dir=%s",
+                        vs,
+                        rec.saved_count if rec else 0,
+                        _clip_dir_for_video_seq(vs),
+                    )
+            except Exception:
+                logger.exception("failed to handle lk.control text stream")
+
+        asyncio.create_task(_process())
     extra_video_tasks: dict[str, asyncio.Task[None]] = {}
     stats_tasks: dict[str, asyncio.Task[None]] = {}
     stats_aggs: dict[str, _StreamIndexAggregator] = {}
@@ -873,13 +1277,18 @@ async def entrypoint(ctx: JobContext) -> None:
         # 通过 sampler hook 来确认我们确实收到过 rtc.VideoFrame
         video_sampler=_log_once_video_sampler,
     )
+    # 未配置 TTS 时必须关闭语音输出，否则生成回复仍会走 _tts_inference_task 并触发
+    # RuntimeError: tts_node called but no TTS node is available
+    session.output.set_audio_enabled(False)
 
-    agent = Agent(
+    agent = _MultimodalRestAgent(
         instructions=(
             "You are a multimodal assistant: you understand the user's speech and text."
             " This stack uses a REST multimodal API—mostly text in chat; when images are "
             "injected for a turn, use them to answer visual questions."
-            "\n\nReply in clear, natural English: concise, conversational, and complete."
+            "\n\nReply in clear, natural English. For multiple-choice or explanation tasks, give "
+            "enough reasoning: cite what you see in the frames, rule out alternatives when relevant, "
+            "and note uncertainty. Avoid one-word answers unless the user asks for brevity only."
         ),
     )
 
@@ -989,14 +1398,50 @@ async def entrypoint(ctx: JobContext) -> None:
 
                 logger.info("[用户输入] %s (lk.chat from=%s)", user_text, participant_identity)
 
-                if not round_dir and not suffix_part:
-                    logger.warning(
-                        "[lk.chat] 未带 round_dir/frames 或 suffix_part，本轮不会落盘对齐图；"
-                        "请确认浏览器已打开同源的 web 服务且 /source_burst 或 /source_frame 上传成功。"
-                    )
+                # 与 round_dir 对齐的 video 序号（供后续 burst 对齐与 clip 等待逻辑共用）
+                video_seq_for_round = _video_seq_from_round_dir(round_dir) if round_dir else None
 
-                # 恢复默认任务根目录；多图轮次会指向 dataset/<run>/videoN/Q_m/ 子目录供 LLM 只读该轮 agent 图。
-                os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(task_img_dir.resolve())
+                # 目标：同一视频段内用户问多少次，都注入同一批 clip/ 帧（按 agent_00.. 顺序，最多 limit 张）。
+                # 若已指向 clip 且仍存在，保持不变；否则尝试指向当前/最新 clip；都不满足再回退 task 根目录。
+                cur_dir = os.getenv("MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR", "").strip()
+                cur_path = Path(cur_dir) if cur_dir else None
+                if not (cur_path and cur_path.exists() and cur_path.name == _CLIP_DIRNAME and _clip_has_any_frames(cur_path)):
+                    chosen_clip: Path | None = None
+                    prefer_video_seq = video_seq_for_round if video_seq_for_round is not None else current_video_seq
+                    if prefer_video_seq is not None:
+                        cd = _clip_dir_for_video_seq(prefer_video_seq)
+                        if cd.exists() and _clip_has_any_frames(cd):
+                            chosen_clip = cd
+                    if chosen_clip is None:
+                        chosen_clip = _find_latest_clip_dir()
+                    if chosen_clip is not None:
+                        os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(chosen_clip)
+                    else:
+                        os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(task_img_dir.resolve())
+
+                inj_src = Path(
+                    (os.getenv("MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR") or "").strip() or str(task_img_dir.resolve())
+                ).resolve()
+                n_agent_jpg = _count_agent_jpegs_in_dir(inj_src)
+                if inj_src.name == _CLIP_DIRNAME and n_agent_jpg > 0:
+                    logger.info(
+                        "[lk.chat] 送 LLM：已注入 clip，目录=%s，共 %d 张 agent_*.jpg（API 最多送 %d 张）",
+                        inj_src,
+                        n_agent_jpg,
+                        _MAX_IMAGES_PER_TURN,
+                    )
+                elif n_agent_jpg > 0:
+                    logger.info(
+                        "[lk.chat] 送 LLM：已注入图片，目录=%s，共 %d 张 agent_*.jpg（API 最多送 %d 张）",
+                        inj_src,
+                        n_agent_jpg,
+                        _MAX_IMAGES_PER_TURN,
+                    )
+                else:
+                    logger.warning(
+                        "[lk.chat] 送 LLM：未注入图片（目录 %s 内无 agent_*.jpg）",
+                        inj_src,
+                    )
 
                 agent_saved_count = 0
                 if round_dir and frames_payload:
@@ -1032,7 +1477,13 @@ async def entrypoint(ctx: JobContext) -> None:
                                     fr["slot"],
                                     fr["server_recv_ms"],
                                 )
-                        os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(ex_dir)
+                        # 若 clip 已存在则保持指向 clip（保证一致性）；否则回退到本轮对齐帧目录 ex_dir
+                        if video_seq_for_round is None:
+                            os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(ex_dir)
+                        else:
+                            clip_dir = _clip_dir_for_video_seq(video_seq_for_round)
+                            if not (clip_dir.exists() and _clip_has_any_frames(clip_dir)):
+                                os.environ["MULTIMODAL_CURRENT_TASK_SOURCE_IMG_DIR"] = str(ex_dir)
                 elif server_recv_ms is not None and suffix_part:
                     out_path = task_img_dir / f"agent_{suffix_part}.jpg"
                     ok = frame_buffer.persist_near_server_recv_ms(
@@ -1045,6 +1496,16 @@ async def entrypoint(ctx: JobContext) -> None:
                         logger.info("[agent对齐帧] suffix=%s server_recv_ms=%s saved=%s", suffix_part, server_recv_ms, out_path)
                     else:
                         logger.info("[agent对齐帧] suffix=%s server_recv_ms=%s miss(no buffer or drift too large)", suffix_part, server_recv_ms)
+
+                # 若 clip 正在录制且用户已开始提问：尽量等 clip 录完再喂给 LLM，保证“每次提问图片输入一致”
+                if video_seq_for_round is not None:
+                    rec = clip_recorders.get(video_seq_for_round)
+                    if rec is not None and not rec.is_done:
+                        wait_sec = float(_CLIP_DEFAULT_MAX_SEC) + 2.0
+                        if rec.duration_sec is not None:
+                            wait_sec = float(rec.duration_sec) + 2.0
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(rec.done_event.wait(), timeout=wait_sec)
 
                 if round_dir:
                     with _qa_pending_lock:
@@ -1069,6 +1530,28 @@ async def entrypoint(ctx: JobContext) -> None:
                                 "agent_frame_saved": agent_saved_count > 0,
                             }
                         )
+                else:
+                    # 纯文本 lk.chat + 注入 videoN/clip（无 round_dir / suffix_part）：配对 assistant 后落盘 videoN/clip/qa.json
+                    rel_clip: str | None = None
+                    try:
+                        inj_r = inj_src.resolve()
+                        task_r = task_img_dir.resolve()
+                        rel = inj_r.relative_to(task_r)
+                        if len(rel.parts) == 2:
+                            p0, p1 = rel.parts[0], rel.parts[1]
+                            if re.match(r"^video\d+$", p0) and p1 == _CLIP_DIRNAME:
+                                rel_clip = str(rel).replace("\\", "/")
+                    except (ValueError, OSError):
+                        pass
+                    if rel_clip:
+                        with _qa_pending_lock:
+                            _qa_pending_turns.append(
+                                {
+                                    "round_dir": rel_clip,
+                                    "user_text": user_text,
+                                    "task_dir": str(task_img_dir),
+                                }
+                            )
 
                 await session.interrupt()
                 await session.generate_reply(user_input=user_text)
@@ -1084,12 +1567,25 @@ async def entrypoint(ctx: JobContext) -> None:
         pass
     ctx.room.register_text_stream_handler("lk.chat", _lk_chat_text_handler)
 
+    # Control channel (do not feed LLM)
+    try:
+        ctx.room.unregister_text_stream_handler("lk.control")
+    except Exception:
+        pass
+    ctx.room.register_text_stream_handler("lk.control", _lk_control_text_handler)
+
     try:
         await session.start(
             agent=agent,
             room=ctx.room,
-            room_options=room_io.RoomOptions(video_input=True),
+            room_options=room_io.RoomOptions(
+                video_input=True,
+                # 与未配置 TTS 一致：RoomIO 不要创建发布麦克风流，否则仍会走 TTS 推理
+                audio_output=False,
+            ),
         )
+        # start 后再次关闭语音输出（防止 RoomIO 以外逻辑改状态）
+        session.output.set_audio_enabled(False)
 
         await session.generate_reply(
             instructions=(

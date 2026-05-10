@@ -1,0 +1,60 @@
+# ----- secrets（务必不要推到 GitHub）-----
+.env
+.env.*
+!.env.example
+
+# ----- Python -----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+ENV/
+
+# ----- 测试 / 类型检查 -----
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ----- 本项目运行时产物 -----
+logs/
+logs_livekit/
+*.log
+*.log.*
+
+# token / 临时 JWT（generate_token / start_all 可能写入 logs）
+**/token.jwt
+*.jwt
+
+# 采集数据（体积大、含截图；若要仓库里保留小样例，可删掉下一行并改用 dataset/.gitkeep）
+dataset/
+
+# ----- IDE / 编辑器 -----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ----- 系统 -----
+.DS_Store
+Thumbs.db

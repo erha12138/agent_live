@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 from dataclasses import dataclass
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -59,6 +60,116 @@ class MultimodalClient(Protocol):
     async def analyze(self, req: MultimodalRequest) -> MultimodalResult:
         """根据文本 + 可选图像调用多模态模型并返回文本描述/回答。"""
         ...
+
+
+def _extract_assistant_text(message: dict[str, Any]) -> str:
+    """
+    Normalize OpenAI-compatible `choices[].message` to plain text.
+
+    Some vendors return `content` as str, null, or a list of parts; a few put
+    text in `reasoning_content` / `reasoning`. Empty string is valid from API.
+    """
+    raw = message.get("content")
+    if isinstance(raw, str):
+        return raw.strip()
+    if raw is None:
+        for key in ("reasoning_content", "reasoning", "refusal"):
+            v = message.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for block in raw:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                t = block.get("text")
+                if t is None:
+                    t = block.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "".join(parts).strip()
+    return str(raw).strip()
+
+
+def _message_debug_preview(message: dict[str, Any], max_len: int = 800) -> str:
+    """Compact JSON for logs without huge blobs."""
+    try:
+        s = json.dumps(message, ensure_ascii=False, default=str)
+    except Exception:
+        s = repr(message)
+    if len(s) > max_len:
+        return s[:max_len] + "..."
+    return s
+
+
+def _text_from_choice_dict(choice: dict[str, Any]) -> str:
+    """Extract assistant text from one OpenAI-style choice object."""
+    msg = choice.get("message")
+    if isinstance(msg, dict):
+        t = _extract_assistant_text(msg)
+        if t:
+            return t
+    delta = choice.get("delta")
+    if isinstance(delta, dict):
+        t = _extract_assistant_text(delta)
+        if t:
+            return t
+    raw_text = choice.get("text")
+    if isinstance(raw_text, str) and raw_text.strip():
+        return raw_text.strip()
+    return ""
+
+
+def _pick_best_choice_text(data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """
+    Some vendors put the real reply in choices[k] with role=assistant; others
+    incorrectly leave choices[0].message as role=user with empty content.
+    Prefer assistant + non-empty text; otherwise first non-empty text.
+    """
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"无法解析多模态响应 JSON（无 choices）: {data!r}")
+
+    assistant_texts: list[tuple[int, str]] = []
+    any_texts: list[tuple[int, str]] = []
+
+    for i, ch in enumerate(choices):
+        if not isinstance(ch, dict):
+            continue
+        msg = ch.get("message")
+        role = ""
+        if isinstance(msg, dict):
+            role = str(msg.get("role") or "").lower()
+        t = _text_from_choice_dict(ch)
+        if not t:
+            continue
+        if role == "assistant":
+            assistant_texts.append((i, t))
+        else:
+            any_texts.append((i, t))
+
+    if assistant_texts:
+        idx, text = assistant_texts[0]
+        ch = choices[idx]
+        if isinstance(ch, dict):
+            return text, ch
+    if any_texts:
+        idx, text = any_texts[0]
+        logger.warning(
+            "[Multimodal API] 未找到 role=assistant 的条目，使用 choices[%s] 的非空文本（请核对厂商响应格式）",
+            idx,
+        )
+        ch = choices[idx]
+        if isinstance(ch, dict):
+            return text, ch
+
+    # 全部为空：仍返回第一条 choice 供日志展示
+    ch0 = choices[0]
+    if isinstance(ch0, dict):
+        return "", ch0
+    return "", {"message": {}}
 
 
 def _images_to_openai_content(
@@ -177,13 +288,30 @@ class OpenAICompatibleMultimodalClient:
             else:
                 data = resp.json()
 
-        # OpenAI 兼容常见结构：choices[0].message.content
         try:
-            text = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as e:
+            text, choice_used = _pick_best_choice_text(data)
+        except RuntimeError:
+            raise
+        except Exception as e:
             raise RuntimeError(f"无法解析多模态响应 JSON: {data!r}") from e
 
-        return MultimodalResult(text=str(text), raw=data)
+        if not text:
+            msg = choice_used.get("message") if isinstance(choice_used, dict) else None
+            preview = _message_debug_preview(msg) if isinstance(msg, dict) else repr(choice_used)
+            logger.warning(
+                "[Multimodal API] 返回文本为空 finish_reason=%r model=%s choices=%s message_preview=%s",
+                choice_used.get("finish_reason") if isinstance(choice_used, dict) else None,
+                self._model,
+                len(data.get("choices") or []),
+                preview,
+            )
+            if "ocr" in (self._model or "").lower():
+                logger.warning(
+                    "[Multimodal API] 当前模型名含 ocr：多为文字识别，不适合视频问答；"
+                    "请改用支持图文对话的模型（如 kimi / deepseek-v3 等）并设置 MULTIMODAL_MODEL_ID。"
+                )
+
+        return MultimodalResult(text=text, raw=data)
 
 
 class NoOpMultimodalClient:

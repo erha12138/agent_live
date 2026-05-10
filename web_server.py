@@ -70,7 +70,7 @@ class _AppState:
         self.questions_in_segment = 0
 
     def next_q_dir(self) -> str:
-        """本轮目录：videoN/Q_m（内含 source_00..、agent_00..、webrtc_stats.json、qa.json）"""
+        """本轮目录：videoN/Q_m（内含 source_00..、agent_00..、question_index.json、qa.json）"""
         max_q = _QUESTIONS_PER_VIDEO_SEGMENT
         if max_q > 0 and self.questions_in_segment >= max_q:
             self.video_seq += 1
@@ -85,6 +85,19 @@ class _AppState:
         ts = datetime.now().strftime("%H%M%S_%f")
         suffix_part = f"{self.counter:06d}_{ts}"
         return (self.task_dir / f"source_{suffix_part}{suffix}", suffix_part, self.run_id)
+
+    def trace_path_for_video_seq(self, video_seq: int | None) -> Path:
+        """
+        需求：每个 videoN 目录保存该视频播放期的 network trace。
+        - video_seq=None 时回退到当前 _STATE.video_seq
+        - 输出：dataset/<run_id>/videoN/network_trace.jsonl
+        """
+        vs = self.video_seq if video_seq is None else int(video_seq)
+        if vs < 1:
+            vs = 1
+        d = (self.task_dir / f"video{vs}").resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        return (d / "network_trace.jsonl").resolve()
 
 
 _STATE = _AppState()
@@ -145,7 +158,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if path not in ("/source_frame", "/source_burst", "/webrtc_stats_window", "/new_video_segment"):
+        if path not in ("/source_frame", "/source_burst", "/network_trace_batch", "/new_video_segment"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
 
@@ -190,7 +203,7 @@ class Handler(SimpleHTTPRequestHandler):
         body = self.rfile.read(n)
 
         try:
-            if path == "/webrtc_stats_window":
+            if path == "/network_trace_batch":
                 if content_type != "application/json":
                     self._send_json(
                         HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
@@ -200,30 +213,39 @@ class Handler(SimpleHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError("payload must be object")
-
-                round_dir = payload.get("round_dir")
-                if isinstance(round_dir, str) and round_dir.strip():
-                    rd = (_STATE.task_dir / round_dir.strip()).resolve()
-                    try:
-                        rd.relative_to(_STATE.task_dir.resolve())
-                    except ValueError:
-                        raise ValueError("invalid round_dir") from None
-                    rd.mkdir(parents=True, exist_ok=True)
-                    out_path = (rd / "webrtc_stats.json").resolve()
-                else:
-                    # 兼容旧版：webrtc_stats_<suffix_part|timestamp>.json
-                    suffix_part = payload.get("suffix_part")
-                    if not isinstance(suffix_part, str) or not suffix_part.strip():
-                        suffix_part = datetime.now().strftime("%H%M%S_%f")
-                    safe = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in suffix_part.strip())
-                    out_path = (_STATE.task_dir / f"webrtc_stats_{safe}.json").resolve()
-                out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                samples = payload.get("samples")
+                if not isinstance(samples, list) or not samples:
+                    raise ValueError("samples must be a non-empty list")
+                vs_raw = payload.get("video_seq")
+                video_seq: int | None = None
+                if isinstance(vs_raw, int):
+                    video_seq = vs_raw
+                elif isinstance(vs_raw, float):
+                    video_seq = int(vs_raw)
+                out_path = _STATE.trace_path_for_video_seq(video_seq)
+                try:
+                    out_path.relative_to(_STATE.task_dir.resolve())
+                except ValueError:
+                    raise ValueError("invalid trace path") from None
+                lines: list[str] = []
+                for i, s in enumerate(samples):
+                    if not isinstance(s, dict):
+                        raise ValueError(f"samples[{i}] must be object")
+                    row = dict(s)
+                    row["run_id"] = _STATE.run_id
+                    # 标记该条 trace 归属的视频段，便于后处理
+                    row["video_seq"] = int(video_seq if video_seq is not None else _STATE.video_seq)
+                    lines.append(json.dumps(row, ensure_ascii=False))
+                with out_path.open("a", encoding="utf-8") as f:
+                    for line in lines:
+                        f.write(line + "\n")
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "run_id": _STATE.run_id,
-                        "stats_path": str(out_path),
+                        "trace_path": str(out_path),
+                        "appended": len(lines),
                     },
                 )
                 return
@@ -269,6 +291,27 @@ class Handler(SimpleHTTPRequestHandler):
                             "source_path": str(out_file),
                         }
                     )
+                q_idx: dict[str, Any] = {
+                    "round_dir": round_dir,
+                    "run_id": _STATE.run_id,
+                    "server_recv_ms_first": frames_out[0]["server_recv_ms"],
+                    "server_recv_ms_last": frames_out[-1]["server_recv_ms"],
+                    "recorded_at": datetime.now().isoformat(timespec="milliseconds"),
+                    "network_trace_file": "network_trace.jsonl",
+                }
+                q_client_iso = payload.get("question_client_ts_iso")
+                if isinstance(q_client_iso, str) and q_client_iso.strip():
+                    q_idx["question_client_ts_iso"] = q_client_iso.strip()
+                q_perf = payload.get("question_client_perf_ms")
+                if q_perf is not None:
+                    try:
+                        q_idx["question_client_perf_ms"] = float(q_perf)
+                    except (TypeError, ValueError):
+                        pass
+                (burst_dir / "question_index.json").write_text(
+                    json.dumps(q_idx, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {
